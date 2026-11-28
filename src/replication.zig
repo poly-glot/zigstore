@@ -3,6 +3,12 @@
 //! that appends each entry to the replica's own WAL, applies it through a consumer-supplied
 //! hook, and acks durability back to the leader.
 //!
+//! **Experimental.** The port carries no encryption and no leader authentication, quorum
+//! acks are taken on the follower's word, and the handshake cannot tell a follower whose
+//! WAL diverged from the leader's below the leader's position (there are no timeline ids):
+//! re-seed a former leader with `fetchBaseBackup`, never rejoin it on its own WAL. The hub
+//! binds loopback by default; keep the port on a trusted network.
+//!
 //! The engine ships mechanism only. Leader election and fencing belong to the consumer
 //! (e.g. a Kubernetes Lease): fence the old leader before calling `promote` on a replica.
 //! Synchronous replication is opt-in via the store-owned `CommitGate` — pass
@@ -36,6 +42,16 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Fixed byte length of a follower's name in the handshake (zero-padded).
 pub const REPLICA_NAME_LEN = 32;
+
+/// Byte length of the shared secret a hub and its followers present in the handshake.
+pub const SHARED_SECRET_LEN = 32;
+
+/// Handshake version a follower sends when it holds a shared secret: the 48-byte
+/// `HandshakeRequest` is followed by the `SHARED_SECRET_LEN` secret bytes. A hub with a
+/// secret accepts only this version; a hub without one accepts only `PROTOCOL_VERSION`.
+/// The secret travels in the clear, so it keeps strangers off the port but does not stop
+/// an on-path attacker; put the port behind a TLS tunnel or a private network for that.
+pub const AUTHENTICATED_PROTOCOL_VERSION: u32 = 2;
 
 /// Follower → leader handshake: `start_lsn` is the highest sequence the follower already
 /// holds durably; the leader streams from `start_lsn + 1`.
@@ -78,6 +94,8 @@ const MAX_STREAM_DATA_LEN: u32 = 16 * 1024 * 1024;
 const MAX_FOLLOWER_SLOTS = 64;
 
 const HANDSHAKE_TIMEOUT_MS: u64 = 5000;
+
+const MAX_PENDING_HANDSHAKES = 16;
 
 const ACCEPT_POLL_MS: u64 = 100;
 
@@ -225,19 +243,21 @@ pub const ReplicaHost = struct {
     apply_entry: *const fn (ctx: *anyopaque, entry: wal_replay.ReplayEntry) anyerror!void,
 };
 
-/// Leader listener configuration. `port = 0` binds an ephemeral port (read it back via
-/// `Hub.port()`). `sync_standbys = 0` keeps replication asynchronous; `n > 0` advances
+/// Leader listener configuration. The hub binds loopback by default; binding any other
+/// address requires `shared_secret`, which every follower must present in its handshake.
+/// `port = 0` binds an ephemeral port (read it back via `Hub.port()`). `sync_standbys = 0` keeps replication asynchronous; `n > 0` advances
 /// `commit_gate` to the n-th highest follower durable ack. The gate pointer must outlive
 /// the hub — pass `Store.syncGate()` (store-owned) and wire the same pointer into
 /// `Store.setCommitGate` to make commits wait on it.
 pub const HubConfig = struct {
-    bind_address: [4]u8 = .{ 0, 0, 0, 0 },
+    bind_address: [4]u8 = .{ 127, 0, 0, 1 },
     port: u16 = 0,
     sync_standbys: u8 = 0,
     commit_gate: ?*CommitGate = null,
     max_followers: u8 = 8,
     heartbeat_interval_ms: u64 = 1000,
     ack_timeout_ms: u64 = 10_000,
+    shared_secret: ?[SHARED_SECRET_LEN]u8 = null,
 };
 
 /// One connected follower's acks, as reported by `Hub.status`.
@@ -271,12 +291,15 @@ pub const Hub = struct {
     followers_mutex: Io.Mutex,
     followers: [MAX_FOLLOWER_SLOTS]?*Follower,
     backup_mutex: Io.Mutex,
-    backup_group: Io.Group,
+    connection_group: Io.Group,
+    pending_handshakes: std.atomic.Value(u32),
 
     /// Binds the listener on `io`, spawns the accept thread, and returns the heap-allocated
-    /// hub. Release with `stop`.
+    /// hub. Release with `stop`. Fails with `error.UnauthenticatedBind` for a non-loopback
+    /// `bind_address` without a `shared_secret`.
     pub fn start(io: Io, allocator: std.mem.Allocator, host: PrimaryHost, cfg: HubConfig) !*Hub {
         std.debug.assert(cfg.max_followers <= MAX_FOLLOWER_SLOTS);
+        if (cfg.bind_address[0] != 127 and cfg.shared_secret == null) return error.UnauthenticatedBind;
 
         const address: Io.net.IpAddress = .{ .ip4 = .{ .bytes = cfg.bind_address, .port = cfg.port } };
         var server = try address.listen(io, .{ .reuse_address = true });
@@ -302,7 +325,8 @@ pub const Hub = struct {
             .followers_mutex = .init,
             .followers = @splat(null),
             .backup_mutex = .init,
-            .backup_group = .init,
+            .connection_group = .init,
+            .pending_handshakes = .init(0),
         };
 
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
@@ -320,7 +344,7 @@ pub const Hub = struct {
         self.accept_thread.join();
         sys.close(self.listener_fd);
 
-        self.backup_group.await(self.io) catch {};
+        self.connection_group.await(self.io) catch {};
 
         var live: [MAX_FOLLOWER_SLOTS]?*Follower = @splat(null);
         {
@@ -389,7 +413,16 @@ pub const Hub = struct {
                     continue;
                 },
             };
-            self.handleConnection(fd);
+            if (self.pending_handshakes.fetchAdd(1, .acq_rel) >= MAX_PENDING_HANDSHAKES) {
+                _ = self.pending_handshakes.fetchSub(1, .acq_rel);
+                sys.close(fd);
+                continue;
+            }
+            self.connection_group.concurrent(self.io, handleConnection, .{ self, fd }) catch |err| {
+                log.warn("replication: handshake thread spawn failed: {}", .{err});
+                _ = self.pending_handshakes.fetchSub(1, .acq_rel);
+                sys.close(fd);
+            };
         }
     }
 
@@ -398,20 +431,13 @@ pub const Hub = struct {
         setSockTimeout(fd, sys.SO.RCVTIMEO, HANDSHAKE_TIMEOUT_MS);
         setSockTimeout(fd, sys.SO.SNDTIMEO, self.cfg.ack_timeout_ms);
 
-        var req_buf: [@sizeOf(HandshakeRequest)]u8 = undefined;
-        readFull(fd, &req_buf) catch {
+        const req = self.readHandshake(fd) orelse {
             sys.close(fd);
             return;
         };
-        const req = std.mem.bytesToValue(HandshakeRequest, &req_buf);
 
-        if (req.magic == BACKUP_MAGIC and req.version == PROTOCOL_VERSION) {
-            self.backup_group.concurrent(self.io, serveBackupThread, .{ self, fd }) catch |err| {
-                log.err("replication: backup thread spawn failed: {}", .{err});
-                respond(fd, .rejected, 0);
-                sys.close(fd);
-                return;
-            };
+        if (req.magic == BACKUP_MAGIC) {
+            self.serveBackup(fd);
             return;
         }
 
@@ -449,7 +475,44 @@ pub const Hub = struct {
         };
     }
 
-    fn serveBackupThread(self: *Hub, fd: sys.fd_t) void {
+    fn readHandshake(self: *Hub, fd: sys.fd_t) ?HandshakeRequest {
+        defer _ = self.pending_handshakes.fetchSub(1, .acq_rel);
+        const deadline_ms = sys.milliTimestamp() + @as(i64, HANDSHAKE_TIMEOUT_MS);
+
+        var req_buf: [@sizeOf(HandshakeRequest)]u8 = undefined;
+        self.readFullBefore(fd, &req_buf, deadline_ms) catch return null;
+        const req = std.mem.bytesToValue(HandshakeRequest, &req_buf);
+
+        if (!self.authenticate(fd, req, deadline_ms)) {
+            respond(fd, .rejected, 0);
+            return null;
+        }
+        return req;
+    }
+
+    fn authenticate(self: *Hub, fd: sys.fd_t, req: HandshakeRequest, deadline_ms: i64) bool {
+        const expected = self.cfg.shared_secret orelse return req.version == PROTOCOL_VERSION;
+        if (req.version != AUTHENTICATED_PROTOCOL_VERSION) return false;
+        var presented: [SHARED_SECRET_LEN]u8 = undefined;
+        self.readFullBefore(fd, &presented, deadline_ms) catch return false;
+        return std.crypto.timing_safe.eql([SHARED_SECRET_LEN]u8, presented, expected);
+    }
+
+    fn readFullBefore(self: *Hub, fd: sys.fd_t, buf: []u8, deadline_ms: i64) !void {
+        var off: usize = 0;
+        while (off < buf.len) {
+            if (self.shutdown.load(.acquire)) return error.HubStopping;
+            const remaining_ms = deadline_ms - sys.milliTimestamp();
+            if (remaining_ms <= 0) return error.HandshakeTimeout;
+            var fds = [_]sys.pollfd{.{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }};
+            if (try sys.poll(&fds, @intCast(@min(remaining_ms, ACCEPT_POLL_MS))) == 0) continue;
+            const n = try sys.read(fd, buf[off..]);
+            if (n == 0) return error.ConnectionClosed;
+            off += n;
+        }
+    }
+
+    fn serveBackup(self: *Hub, fd: sys.fd_t) void {
         defer sys.close(fd);
 
         const shost = self.host.snapshot_host orelse {
@@ -457,7 +520,10 @@ pub const Hub = struct {
             return;
         };
 
-        self.backup_mutex.lockUncancelable(self.io);
+        if (!self.backup_mutex.tryLock()) {
+            respond(fd, .rejected, 0);
+            return;
+        }
         defer self.backup_mutex.unlock(self.io);
 
         const result = snapshot.forceBaseBackup(shost) catch |err| {
@@ -491,7 +557,7 @@ pub const Hub = struct {
     }
 
     fn judgeHandshake(self: *Hub, req: HandshakeRequest, boundary: wal.DurableBoundary) HandshakeStatus {
-        if (req.magic != HANDSHAKE_MAGIC or req.version != PROTOCOL_VERSION) return .rejected;
+        if (req.magic != HANDSHAKE_MAGIC) return .rejected;
         if (req.start_lsn > boundary.sequence) return .diverged;
         if (req.start_lsn < boundary.sequence) {
             var probe = wal_follow.FollowReader.init(self.io, self.allocator, self.host.data_dir, req.start_lsn) catch return .rejected;
@@ -666,10 +732,16 @@ const Follower = struct {
             if (frame[0] != MSG_ACK) break;
 
             const durable = std.mem.readInt(u64, frame[1..9], .little);
-            const durable_advanced = durable != self.durable_ack.load(.acquire);
+            const applied = std.mem.readInt(u64, frame[9..17], .little);
+            const previous = self.durable_ack.load(.acquire);
+            const leader_durable = self.hub.host.wal.durableBoundary().sequence;
+            if (durable < previous or durable > leader_durable or applied > leader_durable) {
+                log.warn("replication: dropping follower that acked {d}/{d} outside [{d}, {d}]", .{ durable, applied, previous, leader_durable });
+                break;
+            }
             self.durable_ack.store(durable, .release);
-            self.applied_ack.store(std.mem.readInt(u64, frame[9..17], .little), .release);
-            if (durable_advanced) self.hub.recompute();
+            self.applied_ack.store(applied, .release);
+            if (durable != previous) self.hub.recompute();
         }
 
         self.closing.store(true, .release);
@@ -695,6 +767,7 @@ const Follower = struct {
 
 /// Follower connection configuration. `replica_name` is copied (≤ `REPLICA_NAME_LEN`
 /// bytes); reconnect backoff doubles from `reconnect_min_ms` up to `reconnect_max_ms`.
+/// `shared_secret` must match the hub's `HubConfig.shared_secret` (both null, or equal).
 pub const ReceiverConfig = struct {
     leader_address: [4]u8,
     leader_port: u16,
@@ -702,6 +775,7 @@ pub const ReceiverConfig = struct {
     reconnect_min_ms: u64 = 200,
     reconnect_max_ms: u64 = 5000,
     ack_timeout_ms: u64 = 10_000,
+    shared_secret: ?[SHARED_SECRET_LEN]u8 = null,
 };
 
 /// Receiver lifecycle phase. `needs_rebootstrap`, `diverged`, and `failed` are terminal:
@@ -855,13 +929,12 @@ pub const Receiver = struct {
     fn session(self: *Receiver, fd: sys.fd_t) !void {
         setSockTimeouts(fd, self.cfg.ack_timeout_ms);
 
-        const req = HandshakeRequest{
+        try writeHandshake(fd, .{
             .magic = HANDSHAKE_MAGIC,
-            .version = PROTOCOL_VERSION,
             .start_lsn = self.host.wal.getSequence(),
             .replica_name = self.name,
-        };
-        try writeFull(fd, std.mem.asBytes(&req));
+            .shared_secret = self.cfg.shared_secret,
+        });
 
         var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
         try readFull(fd, &resp_buf);
@@ -982,11 +1055,17 @@ pub const BaseBackupInfo = struct {
 
 /// Bootstrap (or re-bootstrap, after `needs_rebootstrap`) a replica's data directory from
 /// the leader's base backup: connects to the leader's replication port, requests a
-/// page-consistent copy, removes any stale `wal.bin`, writes `store.dat` and then
-/// `snapshot.meta` into `data_dir`, and returns the backup's WAL sequence. Call it with no
+/// page-consistent copy, and downloads it beside the existing files as `store.dat.part`
+/// and `snapshot.meta.part`. Only once both are complete, checksummed and synced does it
+/// remove any stale `wal.bin`, rename `store.dat` and then `snapshot.meta` into place and
+/// sync `data_dir`; a failed transfer leaves the replica's existing files untouched. The
+/// replica needs free space for its old store and the new one together; the announced length
+/// is reserved before streaming and a short disk returns `error.NoSpaceLeft`. Returns
+/// the backup's WAL sequence. Call it with no
 /// store open on `data_dir`; opening the store afterwards resumes the WAL sequence from the
 /// snapshot metadata, so a `Receiver.start` continues streaming exactly past the base.
 pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig, data_dir: []const u8) !BaseBackupInfo {
+    _ = allocator;
     const name = try buildReplicaName(cfg.replica_name);
 
     const address: Io.net.IpAddress = .{ .ip4 = .{ .bytes = cfg.leader_address, .port = cfg.leader_port } };
@@ -995,13 +1074,12 @@ pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig
     const fd = stream.socket.handle;
     setSockTimeouts(fd, cfg.ack_timeout_ms);
 
-    const req = HandshakeRequest{
+    try writeHandshake(fd, .{
         .magic = BACKUP_MAGIC,
-        .version = PROTOCOL_VERSION,
         .start_lsn = 0,
         .replica_name = name,
-    };
-    try writeFull(fd, std.mem.asBytes(&req));
+        .shared_secret = cfg.shared_secret,
+    });
 
     var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
     try readFull(fd, &resp_buf);
@@ -1020,30 +1098,47 @@ pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig
     const meta = std.mem.bytesToValue(snapshot.SnapshotHeader, meta_buf[0..@sizeOf(snapshot.SnapshotHeader)]);
     if (meta.magic != snapshot.SNAP_MAGIC) return error.BadFrame;
 
-    try Io.Dir.cwd().createDirPath(io, data_dir);
+    var dir = try Io.Dir.cwd().createDirPathOpen(io, data_dir, .{ .open_options = .{ .iterate = true } });
+    defer dir.close(io);
 
-    const wal_path = try Io.Dir.path.join(allocator, &.{ data_dir, "wal.bin" });
-    defer allocator.free(wal_path);
-    Io.Dir.cwd().deleteFile(io, wal_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
+    errdefer dir.deleteFile(io, "store.dat.part") catch {};
+    try receiveFile(io, fd, dir, "store.dat.part", try readLen(fd));
 
-    const data_len = try readLen(fd);
-    const store_path = try Io.Dir.path.join(allocator, &.{ data_dir, "store.dat" });
-    defer allocator.free(store_path);
-    try receiveFile(io, fd, store_path, data_len);
-
-    const meta_path = try Io.Dir.path.join(allocator, &.{ data_dir, "snapshot.meta" });
-    defer allocator.free(meta_path);
+    errdefer dir.deleteFile(io, "snapshot.meta.part") catch {};
     {
-        const meta_file = try Io.Dir.cwd().createFile(io, meta_path, .{ .truncate = true });
+        const meta_file = try dir.createFile(io, "snapshot.meta.part", .{ .truncate = true });
         defer meta_file.close(io);
         try meta_file.writePositionalAll(io, meta_buf[0..meta_len], 0);
         try meta_file.sync(io);
     }
 
+    dir.deleteFile(io, "wal.bin") catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    try Io.Dir.rename(dir, "store.dat.part", dir, "store.dat", io);
+    try Io.Dir.rename(dir, "snapshot.meta.part", dir, "snapshot.meta", io);
+    try sys.fsync(dir.handle);
+
     return .{ .wal_sequence = meta.wal_sequence };
+}
+
+const OutgoingHandshake = struct {
+    magic: u32,
+    start_lsn: u64,
+    replica_name: [REPLICA_NAME_LEN]u8,
+    shared_secret: ?[SHARED_SECRET_LEN]u8,
+};
+
+fn writeHandshake(fd: sys.fd_t, handshake: OutgoingHandshake) !void {
+    const req = HandshakeRequest{
+        .magic = handshake.magic,
+        .version = if (handshake.shared_secret == null) PROTOCOL_VERSION else AUTHENTICATED_PROTOCOL_VERSION,
+        .start_lsn = handshake.start_lsn,
+        .replica_name = handshake.replica_name,
+    };
+    try writeFull(fd, std.mem.asBytes(&req));
+    if (handshake.shared_secret) |secret| try writeFull(fd, &secret);
 }
 
 fn readLen(fd: sys.fd_t) !u64 {
@@ -1094,9 +1189,19 @@ fn sendFile(io: Io, fd: sys.fd_t, path: []const u8) !void {
     try writeCrc(fd, crc.final());
 }
 
-fn receiveFile(io: Io, fd: sys.fd_t, path: []const u8, len: u64) !void {
-    const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+fn receiveFile(io: Io, fd: sys.fd_t, dir: Io.Dir, name: []const u8, len: u64) !void {
+    const file = try dir.createFile(io, name, .{ .truncate = true });
     defer file.close(io);
+
+    // The copy lands beside the live store, so the replica needs room for both. Reserve the
+    // leader's announced length up front: a disk that cannot hold it fails here with
+    // NoSpaceLeft before any byte is streamed, and the space cannot vanish mid-transfer.
+    if (len > 0) {
+        sys.fallocate(file.handle, len) catch |err| switch (err) {
+            error.OperationNotSupported => {},
+            else => return err,
+        };
+    }
 
     var crc = std.hash.crc.Crc32.init();
     var chunk: [64 * 1024]u8 = undefined;
@@ -1753,4 +1858,312 @@ test "a reaped follower does not block the next registration" {
     try readFull(conn2.socket.handle, &resp_buf);
     const resp = std.mem.bytesToValue(HandshakeResponse, &resp_buf);
     try std.testing.expectEqual(@intFromEnum(HandshakeStatus.accepted), resp.status);
+}
+
+test "a hub binds loopback unless told otherwise" {
+    const cfg = HubConfig{};
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, cfg.bind_address);
+}
+
+fn rawHandshake(fd: sys.fd_t, name: []const u8) !HandshakeResponse {
+    const req = HandshakeRequest{
+        .magic = HANDSHAKE_MAGIC,
+        .version = PROTOCOL_VERSION,
+        .start_lsn = 0,
+        .replica_name = try buildReplicaName(name),
+    };
+    try writeFull(fd, std.mem.asBytes(&req));
+    var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
+    try readFull(fd, &resp_buf);
+    return std.mem.bytesToValue(HandshakeResponse, &resp_buf);
+}
+
+test "idle sockets on the replication port do not delay another follower's handshake" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{});
+    defer hub.stop();
+
+    var idle: [3]Io.net.Stream = undefined;
+    for (&idle) |*stream| stream.* = try connectLocal(hub.port());
+    defer for (idle) |stream| stream.close(std.testing.io);
+    sleepNs(50 * std.time.ns_per_ms);
+
+    const prompt = try connectLocal(hub.port());
+    defer prompt.close(std.testing.io);
+    const started = Io.Clock.awake.now(std.testing.io);
+    const resp = try rawHandshake(prompt.socket.handle, "prompt");
+    const elapsed_ms = @divTrunc(started.untilNow(std.testing.io, .awake).toNanoseconds(), std.time.ns_per_ms);
+
+    try std.testing.expectEqual(@intFromEnum(HandshakeStatus.accepted), resp.status);
+    try std.testing.expect(elapsed_ms < 2000);
+}
+
+test "a handshake drip-fed one byte at a time is cut off at its deadline" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{});
+    defer hub.stop();
+
+    const drip = try connectLocal(hub.port());
+    defer drip.close(std.testing.io);
+    const fd = drip.socket.handle;
+
+    const started = Io.Clock.awake.now(std.testing.io);
+    var closed_by_hub = false;
+    for (0..@sizeOf(HandshakeRequest) - 1) |_| {
+        _ = std.os.linux.sendto(fd, "Z", 1, std.os.linux.MSG.NOSIGNAL, null, 0);
+        var fds = [_]sys.pollfd{.{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }};
+        if (try sys.poll(&fds, 1000) > 0) {
+            closed_by_hub = true;
+            break;
+        }
+        if (started.untilNow(std.testing.io, .awake).toNanoseconds() > 10 * std.time.ns_per_s) break;
+    }
+    const elapsed_ms = @divTrunc(started.untilNow(std.testing.io, .awake).toNanoseconds(), std.time.ns_per_ms);
+
+    try std.testing.expect(closed_by_hub);
+    try std.testing.expect(elapsed_ms < HANDSHAKE_TIMEOUT_MS + 2000);
+}
+
+test "a base backup request while another is running is refused at once instead of queueing" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+    var tmp_follower = std.testing.tmpDir(.{});
+    defer tmp_follower.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{});
+    defer hub.stop();
+
+    const follower_dir = try tmpDirPath(allocator, &tmp_follower);
+    defer allocator.free(follower_dir);
+
+    hub.backup_mutex.lockUncancelable(std.testing.io);
+    defer hub.backup_mutex.unlock(std.testing.io);
+    try std.testing.expectError(error.BackupRefused, fetchBaseBackup(std.testing.io, allocator, localReceiverConfig(hub), follower_dir));
+}
+
+test "a hub refuses to listen on a non-loopback address without a shared secret" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+
+    try std.testing.expectError(error.UnauthenticatedBind, Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{
+        .bind_address = .{ 0, 0, 0, 0 },
+    }));
+}
+
+test "a hub with a shared secret serves only followers that present it" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+    var tmp_follower = std.testing.tmpDir(.{});
+    defer tmp_follower.cleanup();
+    var tmp_backup = std.testing.tmpDir(.{});
+    defer tmp_backup.cleanup();
+
+    const secret: [SHARED_SECRET_LEN]u8 = @splat(0x5e);
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{
+        .bind_address = .{ 0, 0, 0, 0 },
+        .shared_secret = secret,
+    });
+    defer hub.stop();
+    try commitTestRecord(leader, 1, 1);
+
+    {
+        const conn = try connectLocal(hub.port());
+        defer conn.close(std.testing.io);
+        const resp = try rawHandshake(conn.socket.handle, "no-secret");
+        try std.testing.expectEqual(@intFromEnum(HandshakeStatus.rejected), resp.status);
+        try std.testing.expectEqual(@as(u64, 0), resp.durable_lsn);
+    }
+    {
+        const conn = try connectLocal(hub.port());
+        defer conn.close(std.testing.io);
+        const wrong: [SHARED_SECRET_LEN]u8 = @splat(0x5f);
+        try writeHandshake(conn.socket.handle, .{
+            .magic = HANDSHAKE_MAGIC,
+            .start_lsn = 0,
+            .replica_name = try buildReplicaName("wrong-secret"),
+            .shared_secret = wrong,
+        });
+        var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
+        try readFull(conn.socket.handle, &resp_buf);
+        const resp = std.mem.bytesToValue(HandshakeResponse, &resp_buf);
+        try std.testing.expectEqual(@intFromEnum(HandshakeStatus.rejected), resp.status);
+    }
+
+    var with_secret = localReceiverConfig(hub);
+    with_secret.shared_secret = secret;
+    {
+        const follower = try openStore(allocator, &tmp_follower);
+        defer closeStore(follower);
+        const recv = try Receiver.start(std.testing.io, allocator, try follower.replicaHost(follower, applyReplicaEntry), with_secret);
+        defer recv.stop();
+        try waitForApplied(recv, 1);
+    }
+
+    const backup_dir = try tmpDirPath(allocator, &tmp_backup);
+    defer allocator.free(backup_dir);
+    try std.testing.expectError(error.BackupRefused, fetchBaseBackup(std.testing.io, allocator, localReceiverConfig(hub), backup_dir));
+    try std.testing.expectEqual(@as(u64, 1), (try fetchBaseBackup(std.testing.io, allocator, with_secret, backup_dir)).wal_sequence);
+}
+
+test "an ack beyond the leader's durable LSN drops the follower and never reaches the quorum gate" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    try commitTestRecord(leader, 1, 1);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{
+        .sync_standbys = 1,
+        .commit_gate = leader.syncGate(),
+    });
+    defer hub.stop();
+
+    const conn = try connectLocal(hub.port());
+    defer conn.close(std.testing.io);
+    const fd = conn.socket.handle;
+    const resp = try rawHandshake(fd, "forger");
+    try std.testing.expectEqual(@intFromEnum(HandshakeStatus.accepted), resp.status);
+
+    var forged: [17]u8 = undefined;
+    forged[0] = MSG_ACK;
+    std.mem.writeInt(u64, forged[1..9], std.math.maxInt(u64), .little);
+    std.mem.writeInt(u64, forged[9..17], std.math.maxInt(u64), .little);
+    try writeFull(fd, &forged);
+
+    var follower_stats: [4]FollowerStatus = undefined;
+    var polls: usize = 0;
+    while (hub.status(&follower_stats).follower_count != 0) : (polls += 1) {
+        if (polls >= 200) break;
+        sleepNs(POLL_INTERVAL_NS);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), hub.status(&follower_stats).follower_count);
+    try std.testing.expect(leader.syncGate().current() <= leader.wal_writer.?.durableBoundary().sequence);
+}
+
+const TruncatingLeader = struct {
+    listen_fd: sys.fd_t,
+    meta: [@sizeOf(snapshot.SnapshotHeader)]u8,
+    store_len: u64 = 1 << 30,
+
+    fn serveHalfABackup(self: *TruncatingLeader) void {
+        const fd = sys.accept4(self.listen_fd, null, null, sys.SOCK.CLOEXEC) catch return;
+        defer sys.close(fd);
+        var req: [@sizeOf(HandshakeRequest)]u8 = undefined;
+        readFull(fd, &req) catch return;
+        Hub.respond(fd, .accepted, 7);
+        writeLen(fd, self.meta.len) catch return;
+        writeFull(fd, &self.meta) catch return;
+        writeCrc(fd, std.hash.crc.Crc32.hash(&self.meta)) catch return;
+        writeLen(fd, self.store_len) catch return;
+        const junk: [100 * 1024]u8 = @splat(0xAB);
+        writeFull(fd, &junk) catch return;
+    }
+};
+
+fn fileSizeIn(dir: []const u8, name: []const u8) !?u64 {
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name });
+    const file = Io.Dir.cwd().openFile(std.testing.io, path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(std.testing.io);
+    return (try file.stat(std.testing.io)).size;
+}
+
+test "a base backup that fails mid-transfer leaves the replica's existing store intact" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    {
+        const store = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+        defer store.deinit();
+        for (1..6) |i| try commitTestRecord(store, i, 1);
+    }
+    const store_size = try fileSizeIn(dir, "store.dat");
+    const wal_size = try fileSizeIn(dir, "wal.bin");
+
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+    defer server.deinit(std.testing.io);
+    var leader = TruncatingLeader{ .listen_fd = server.socket.handle, .meta = undefined };
+    const header = snapshot.SnapshotHeader{ .wal_sequence = 7, .timestamp = 0, .page_count = 1 };
+    @memcpy(&leader.meta, std.mem.asBytes(&header));
+    const thread = try std.Thread.spawn(.{}, TruncatingLeader.serveHalfABackup, .{&leader});
+
+    const cfg = ReceiverConfig{
+        .leader_address = .{ 127, 0, 0, 1 },
+        .leader_port = server.socket.address.getPort(),
+        .replica_name = "r",
+        .ack_timeout_ms = 1500,
+    };
+    const result = fetchBaseBackup(std.testing.io, allocator, cfg, dir);
+    thread.join();
+    try std.testing.expect(std.meta.isError(result));
+
+    try std.testing.expectEqual(store_size, try fileSizeIn(dir, "store.dat"));
+    try std.testing.expectEqual(wal_size, try fileSizeIn(dir, "wal.bin"));
+    try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
+
+    const reopened = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+    defer reopened.deinit();
+    var value_buf: [16]u8 = undefined;
+    try std.testing.expect(try reopened.tree("by_id").search(&codec.encodeU64(5), &value_buf) != null);
+}
+
+test "a base backup larger than the replica's free space is refused before it streams" {
+    // Goal: a leader announcing a store the replica's disk cannot hold beside the live one
+    // must fail with NoSpaceLeft up front, not after streaming into a filling disk. Method: a
+    // fake leader announces 8 TiB, more than any test disk has free and below ext4's 16 TiB
+    // file limit; the fetch must return NoSpaceLeft and leave no .part file behind.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+    defer server.deinit(std.testing.io);
+    var leader = TruncatingLeader{ .listen_fd = server.socket.handle, .meta = undefined, .store_len = 8 << 40 };
+    const header = snapshot.SnapshotHeader{ .wal_sequence = 7, .timestamp = 0, .page_count = 1 };
+    @memcpy(&leader.meta, std.mem.asBytes(&header));
+    const thread = try std.Thread.spawn(.{}, TruncatingLeader.serveHalfABackup, .{&leader});
+
+    const cfg = ReceiverConfig{
+        .leader_address = .{ 127, 0, 0, 1 },
+        .leader_port = server.socket.address.getPort(),
+        .replica_name = "r",
+        .ack_timeout_ms = 1500,
+    };
+    const result = fetchBaseBackup(std.testing.io, allocator, cfg, dir);
+    thread.join();
+
+    try std.testing.expectError(error.NoSpaceLeft, result);
+    try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
 }

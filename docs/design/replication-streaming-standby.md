@@ -7,6 +7,14 @@ manual promotion. Tier 2b of the scaling roadmap; it also builds Tier 1's substr
 
 ## What the engine ships, and what it deliberately does not
 
+Replication is **experimental**: the port is unencrypted and the leader is not
+authenticated to the follower, quorum acks are taken on the follower's word, and the hub
+binds loopback by default. Keep the port on a trusted network. Open, each needing a
+protocol version: transport security (TLS or a challenge-response over a nonce instead of
+a secret sent in the clear), leader authentication, acks bound to one authenticated
+follower per name, and a timeline id or start-entry checksum so the handshake catches a
+follower whose WAL diverged below the leader's position.
+
 The engine ships **mechanism**: the `Hub` (leader), the `Receiver` (follower), the
 `CommitGate` (quorum), the WAL retain floor, and `read_only` + `promote()`/`demote()` +
 status on the generated store. **Election and fencing stay with the consumer** — a
@@ -75,9 +83,16 @@ makes the receiver's `expected = getSequence() + 1` continuity check sound.
 Bootstrapping a replica (or recovering one parked in `needs_rebootstrap`) is one call:
 `fetchBaseBackup` requests a base from the leader's replication port (same 48 B handshake
 frame with `BACKUP_MAGIC` instead of `HANDSHAKE_MAGIC` — additive; an old leader replies
-`rejected`), wipes any stale `wal.bin`, writes `store.dat` then `snapshot.meta`, and
-returns the snapshot's WAL sequence. Reopening the store resumes the LSN from that
+`rejected`), downloads `store.dat.part` and `snapshot.meta.part` beside the live files,
+and only once both are checksummed and synced wipes any stale `wal.bin`, renames them into
+place and returns the snapshot's WAL sequence. Reopening the store resumes the LSN from that
 metadata, so `Receiver.start` streams exactly past the base.
+
+Because the copy lands beside the live store, a re-bootstrap needs free space for the old
+`store.dat` and the leader's store together. The receiver reserves the leader's announced
+length with `fallocate` before streaming, so a disk that cannot hold both fails at once with
+`error.NoSpaceLeft` and the old store is untouched. To re-seed a replica that has room for
+only one copy, delete its `data_dir` first (the old leader re-join below does this anyway).
 
 Because pages mutate in place, an unlocked copy of `store.dat` could tear and WAL replay
 cannot repair a torn page image. `forceBaseBackup` therefore copies `store.dat` to
@@ -128,10 +143,13 @@ order of operations, and the order is what makes it safe:
    a receiver is live, so a local commit can never interleave with streamed appends in the
    same WAL.
 4. **Re-point traffic** (the writer Service selector / the TS router's leader transport).
-5. **Re-join the old leader as a standby, never as a writer.** If it accepted any write the
-   new leader never saw, its handshake fails `diverged` — wipe its `data_dir`, re-seed with
-   `fetchBaseBackup`, and start a `Receiver`. The diverged verdict is the engine's last
-   line of defense, not the fencing mechanism.
+5. **Re-join the old leader as a standby, never as a writer, and always from a fresh base
+   backup:** wipe its `data_dir`, re-seed with `fetchBaseBackup`, and start a `Receiver`.
+   Never restart it as a `Receiver` on its own WAL. Its handshake fails `diverged` only
+   while its LSN is above the new leader's; once the new leader has passed it, a WAL tail
+   the new leader never saw (normal under asynchronous replication) is accepted and
+   streamed over, and the two stores silently differ. There are no timeline ids to catch
+   that.
 
 ## Wire format (version 1)
 
@@ -140,8 +158,13 @@ Handshake (little-endian, exact sizes locked by comptime asserts):
 - request, 48 B: `magic u32 = 0x5A524550` (stream) or `0x5A42414B` (base backup;
   `start_lsn` ignored), `version u32 = 1`, `start_lsn u64` ("I hold everything ≤ this"),
   `replica_name [32]u8` zero-padded.
+- authenticated request (version 2): the same 48 B with `version u32 = 2`, followed by the
+  32 B shared secret. A hub configured with `shared_secret` accepts only version 2 with a
+  matching secret (compared in constant time); a hub without one accepts only version 1.
+  A hub refuses to start on a non-loopback address without a secret. The secret travels in
+  the clear: it keeps strangers off the port, not an on-path attacker.
 - response, 16 B: `magic u32`, `status u8` (`accepted` / `lsn_too_old` / `diverged` /
-  `rejected`), 3 pad bytes, `durable_lsn u64`.
+  `rejected`), 3 pad bytes, `durable_lsn u64` (0 when the handshake failed authentication).
 
 Stream:
 

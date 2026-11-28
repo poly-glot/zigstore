@@ -10,8 +10,13 @@ const log = std.log.scoped(.epoll);
 
 pub const MAX_CONNECTIONS = 4096;
 const MAX_EVENTS = 64;
+const MAX_ACCEPTS_PER_EVENT = 64;
+const MAX_RESPONSES_PER_WAKEUP = 16;
 const PARKED_POLL_MS: i32 = 25;
 
+/// Connection buffer pairs each reactor allocates at start-up (64 KiB request plus 256 KiB
+/// response each, so 80 MiB per reactor). Fixed per reactor, so total memory grows linearly
+/// with the reactor count; a reactor whose pool is full evicts its longest-idle connection.
 pub const BUFFER_POOL_SIZE: u16 = 256;
 
 const CONNECTION_TIMEOUT_S: i64 = 30;
@@ -36,8 +41,10 @@ pub const ReleaseVerdict = enum {
 ///   - `header_size`: the minimum number of buffered bytes before a request
 ///     frame's length is known; the reactor calls `process_frames` only once
 ///     this many bytes have arrived.
-///   - `on_shutdown` (optional): invoked once with `ctx` when the primary
-///     reactor's event loop exits, for the application to flush durable state.
+///   - `on_shutdown` (optional): invoked once with `ctx` after every reactor has
+///     stopped, for the application to flush durable state: by `run` after it
+///     joins its reactors, or by a reactor built with `create` when its loop exits.
+///     Reactors built with `createMulti` never invoke it themselves.
 ///   - `release_check` (optional): the reactor calls it for each parked
 ///     connection when its doorbell rings, to decide whether the staged
 ///     response may now be written. Null means the consumer never parks.
@@ -61,6 +68,8 @@ pub const EpollServer = struct {
     listen_fd: sys.fd_t,
     doorbell_fd: sys.fd_t,
     parked_count: u32 = 0,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    invokes_shutdown_hook: bool,
     connections: [MAX_CONNECTIONS]connection.Connection,
 
     fd_to_slot: std.AutoHashMap(sys.fd_t, u16),
@@ -79,22 +88,30 @@ pub const EpollServer = struct {
     const Self = @This();
 
     /// Construct `count` reactors sharing `ctx` and `handler`; only the first
-    /// registers the shutdown pipe with its epoll instance.
+    /// registers the shutdown pipe with its epoll instance. None of them invokes
+    /// `handler.on_shutdown`: the caller does, once every reactor has stopped.
+    /// The connection buffers are committed here, `BUFFER_POOL_SIZE` pairs per reactor.
     pub fn createMulti(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig, count: u32) ![]*Self {
         const reactors = try allocator.alloc(*Self, count);
         errdefer allocator.free(reactors);
         for (reactors, 0..) |*rp, i| {
-            rp.* = try createOne(allocator, ctx, handler, config, i == 0);
+            rp.* = try createOne(allocator, ctx, handler, config, .{ .register_shutdown = i == 0, .invokes_shutdown_hook = false });
         }
         return reactors;
     }
 
-    /// Construct a single reactor that owns the shutdown-pipe registration.
+    /// Construct a single reactor that owns the shutdown-pipe registration and invokes
+    /// `handler.on_shutdown` when its loop exits.
     pub fn create(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig) !*Self {
-        return createOne(allocator, ctx, handler, config, true);
+        return createOne(allocator, ctx, handler, config, .{ .register_shutdown = true, .invokes_shutdown_hook = true });
     }
 
-    fn createOne(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig, register_shutdown: bool) !*Self {
+    const Role = struct {
+        register_shutdown: bool,
+        invokes_shutdown_hook: bool,
+    };
+
+    fn createOne(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig, role: Role) !*Self {
         const listen_fd = try sys.socket(
             sys.AF.INET,
             @as(u32, sys.SOCK.STREAM | sys.SOCK.NONBLOCK | sys.SOCK.CLOEXEC),
@@ -122,7 +139,7 @@ pub const EpollServer = struct {
         };
         try sys.epollCtl(epoll_fd, sys.EPOLL.CTL_ADD, listen_fd, &listen_event);
 
-        if (register_shutdown) {
+        if (role.register_shutdown) {
             const shutdown_fd = signal.getShutdownPipeFd();
             if (shutdown_fd != -1) {
                 var shutdown_event = sys.epoll_event{
@@ -141,7 +158,7 @@ pub const EpollServer = struct {
         };
         try sys.epollCtl(epoll_fd, sys.EPOLL.CTL_ADD, doorbell_fd, &doorbell_event);
 
-        const buf_pool_size: u32 = @max(BUFFER_POOL_SIZE, config.thread_count * 64);
+        const buf_pool_size: u32 = BUFFER_POOL_SIZE;
         const buffer_pairs = try allocator.alloc(connection.BufferPair, buf_pool_size);
         errdefer allocator.free(buffer_pairs);
         const buf_free_stack = try allocator.alloc(u16, buf_pool_size);
@@ -161,6 +178,8 @@ pub const EpollServer = struct {
         server.listen_fd = listen_fd;
         server.doorbell_fd = doorbell_fd;
         server.parked_count = 0;
+        server.stop_requested = .init(false);
+        server.invokes_shutdown_hook = role.invokes_shutdown_hook;
         server.buffer_pairs = buffer_pairs;
         server.free_stack = buf_free_stack;
         server.buf_pool_size = buf_pool_size;
@@ -217,37 +236,20 @@ pub const EpollServer = struct {
         allocator.destroy(self);
     }
 
-    /// Run the event loop until shutdown is signalled. On exit the primary
-    /// reactor invokes the handler's `on_shutdown` hook, if any.
+    /// Run the event loop until shutdown is signalled or `stop` is called. On exit a
+    /// reactor built with `create` invokes the handler's `on_shutdown` hook, if any.
     pub fn run(self: *Self) !void {
         var events: [MAX_EVENTS]sys.epoll_event = undefined;
         const shutdown_fd = signal.getShutdownPipeFd();
 
         log.info("Entering event loop", .{});
 
-        while (!signal.shutdownRequested()) {
+        while (!signal.shutdownRequested() and !self.stop_requested.load(.acquire)) {
             const timeout_ms: i32 = if (self.parked_count > 0) PARKED_POLL_MS else 1000;
             const n = try sys.epollWait(self.epoll_fd, &events, timeout_ms);
 
             self.binary_write_count = 0;
-            var got_shutdown = false;
-
-            for (events[0..n]) |ev| {
-                const fd = ev.data.fd;
-
-                if (fd == self.listen_fd) {
-                    self.acceptConnection();
-                } else if (fd == shutdown_fd) {
-                    log.info("Shutdown signal received via pipe", .{});
-                    got_shutdown = true;
-                    break;
-                } else if (fd == self.doorbell_fd) {
-                    self.drainDoorbell();
-                } else {
-                    self.handleEvent(fd, ev.events);
-                }
-            }
-            if (got_shutdown) break;
+            if (self.dispatchEvents(events[0..n], shutdown_fd)) break;
 
             self.flushBinaryWrites();
 
@@ -257,13 +259,33 @@ pub const EpollServer = struct {
         }
 
         log.info("Event loop exiting", .{});
+        if (!self.invokes_shutdown_hook) return;
         if (self.handler.on_shutdown) |on_shutdown| {
             on_shutdown(self.ctx);
         }
     }
 
+    fn dispatchEvents(self: *Self, events: []const sys.epoll_event, shutdown_fd: sys.fd_t) bool {
+        var listen_ready = false;
+        for (events) |ev| {
+            const fd = ev.data.fd;
+            if (fd == self.listen_fd) {
+                listen_ready = true;
+            } else if (fd == shutdown_fd) {
+                log.info("Shutdown signal received via pipe", .{});
+                return true;
+            } else if (fd == self.doorbell_fd) {
+                self.drainDoorbell();
+            } else {
+                self.handleEvent(fd, ev.events);
+            }
+        }
+        if (listen_ready) self.acceptConnection();
+        return false;
+    }
+
     fn acceptConnection(self: *Self) void {
-        while (true) {
+        for (0..MAX_ACCEPTS_PER_EVENT) |_| {
             var peer_addr: sys.sockaddr = undefined;
             var addr_len: sys.socklen_t = @sizeOf(sys.sockaddr);
             const client_fd = sys.accept4(self.listen_fd, &peer_addr, &addr_len, @as(u32, sys.SOCK.NONBLOCK | sys.SOCK.CLOEXEC)) catch |err| {
@@ -287,32 +309,24 @@ pub const EpollServer = struct {
                 continue;
             }
 
-            const free = self.findFreeSlot() orelse {
-                if (self.evictIdleConnection()) |_| {
-                    const retry_free = self.findFreeSlot() orelse {
-                        sys.close(client_fd);
-                        continue;
-                    };
-                    self.setupConnection(client_fd, retry_free.conn, retry_free.idx);
-                    continue;
-                }
-                log.warn("No free connection slots, rejecting fd={d}", .{client_fd});
+            if (!self.hasCapacity()) self.evictIdleConnection();
+            if (!self.hasCapacity()) {
+                log.warn("No free connection slot or buffer, rejecting fd={d} (pool={d})", .{ client_fd, self.buf_pool_size });
                 sys.close(client_fd);
                 continue;
-            };
+            }
 
-            self.setupConnection(client_fd, free.conn, free.idx);
+            const free = self.findFreeSlot().?;
+            self.setupConnection(client_fd, free.conn, free.idx, self.acquireBuffer().?);
         }
     }
 
-    fn setupConnection(self: *Self, client_fd: sys.fd_t, slot: *connection.Connection, slot_idx: u16) void {
-        sys.setsockopt(client_fd, sys.IPPROTO.TCP, sys.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+    fn hasCapacity(self: *const Self) bool {
+        return self.free_slot_count > 0 and self.free_count > 0;
+    }
 
-        const bp = self.acquireBuffer() orelse {
-            log.warn("Buffer pool exhausted, rejecting fd={d} (pool={d})", .{ client_fd, self.buf_pool_size });
-            sys.close(client_fd);
-            return;
-        };
+    fn setupConnection(self: *Self, client_fd: sys.fd_t, slot: *connection.Connection, slot_idx: u16, bp: *connection.BufferPair) void {
+        sys.setsockopt(client_fd, sys.IPPROTO.TCP, sys.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
 
         slot.fd = client_fd;
         slot.phase = .reading_request;
@@ -325,6 +339,7 @@ pub const EpollServer = struct {
             sys.close(client_fd);
             self.releaseBuffer(bp);
             slot.reset();
+            self.returnSlot(slot_idx);
             return;
         };
 
@@ -338,6 +353,7 @@ pub const EpollServer = struct {
             _ = self.fd_to_slot.remove(client_fd);
             self.releaseBuffer(bp);
             slot.reset();
+            self.returnSlot(slot_idx);
         };
     }
 
@@ -353,9 +369,9 @@ pub const EpollServer = struct {
         }
 
         if (events & sys.EPOLL.IN != 0 and conn.phase == .reading_request) {
-            conn.last_activity = sys.timestamp();
             if (self.drainAndProcess(fd, conn)) return;
             if (conn.response_len > 0) {
+                conn.last_activity = sys.timestamp();
                 if (conn.gate_durable_seq != 0) {
                     conn.phase = .awaiting_durability;
                     conn.parked_at_ms = sys.milliTimestamp();
@@ -396,6 +412,14 @@ pub const EpollServer = struct {
     pub fn ringDoorbell(self: *Self) void {
         const one: u64 = 1;
         _ = sys.write(self.doorbell_fd, std.mem.asBytes(&one)) catch {};
+    }
+
+    /// Asks this reactor's `run` to return after its current iteration, without the process-wide
+    /// shutdown signal. Safe to call from any thread; the doorbell wakes a reactor blocked in
+    /// `epoll_wait`.
+    pub fn stop(self: *Self) void {
+        self.stop_requested.store(true, .release);
+        self.ringDoorbell();
     }
 
     /// Scans parked connections and releases (or fails) each whose gate the handler now clears.
@@ -444,6 +468,10 @@ pub const EpollServer = struct {
                 return true;
             };
             if (n == 0) {
+                if (conn.response_len == 0 and conn.bytes_read >= self.handler.header_size) {
+                    self.handler.process_frames(self.ctx, conn);
+                }
+                if (conn.response_len > 0) break;
                 self.closeConnection(fd);
                 return true;
             }
@@ -464,7 +492,7 @@ pub const EpollServer = struct {
     }
 
     fn finishBinaryWrite(self: *Self, fd: sys.fd_t, conn: *connection.Connection) void {
-        while (true) {
+        for (0..MAX_RESPONSES_PER_WAKEUP) |_| {
             var done = false;
             while (!done) {
                 done = conn.writeChunk() catch {
@@ -506,6 +534,7 @@ pub const EpollServer = struct {
             }
             return;
         }
+        self.armForWrite(conn);
     }
 
     fn closeConnection(self: *Self, fd: sys.fd_t) void {
@@ -548,30 +577,29 @@ pub const EpollServer = struct {
         const now = sys.timestamp();
         for (&self.connections) |*c| {
             if (!c.isActive() or c.fd == -1) continue;
-            if (c.phase != .reading_request) continue;
+            if (!isIdleCandidate(c)) continue;
             if (now - c.last_activity > CONNECTION_TIMEOUT_S) {
                 self.closeConnection(c.fd);
             }
         }
     }
 
-    fn evictIdleConnection(self: *Self) ?u16 {
+    fn evictIdleConnection(self: *Self) void {
         var oldest_time: i64 = std.math.maxInt(i64);
         var oldest_fd: sys.fd_t = -1;
 
         for (&self.connections) |*c| {
-            if (c.phase == .reading_request and c.last_activity < oldest_time) {
+            if (isIdleCandidate(c) and c.last_activity < oldest_time) {
                 oldest_time = c.last_activity;
                 oldest_fd = c.fd;
             }
         }
 
-        if (oldest_fd != -1) {
-            const slot_idx = self.fd_to_slot.get(oldest_fd);
-            self.closeConnection(oldest_fd);
-            return slot_idx;
-        }
-        return null;
+        if (oldest_fd != -1) self.closeConnection(oldest_fd);
+    }
+
+    fn isIdleCandidate(c: *const connection.Connection) bool {
+        return c.phase == .reading_request or c.phase == .writing_response;
     }
 
     fn findConnection(self: *Self, fd: sys.fd_t) ?*connection.Connection {
@@ -745,4 +773,330 @@ test "handleEvent still reaps an owned slot whose connection went inactive" {
 
     try std.testing.expect(!server.fd_to_slot.contains(fd));
     try std.testing.expect(!fdIsOpen(fd));
+}
+
+fn listenPort(server: *EpollServer) u16 {
+    var addr: sys.sockaddr.in = undefined;
+    var len: sys.socklen_t = @sizeOf(sys.sockaddr.in);
+    _ = std.os.linux.getsockname(server.listen_fd, @ptrCast(&addr), &len);
+    return std.mem.bigToNative(u16, addr.port);
+}
+
+fn connectLoopback(port: u16) !sys.fd_t {
+    const fd = try sys.socket(sys.AF.INET, sys.SOCK.STREAM | sys.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
+    const addr = sys.sockaddr.in{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    const rc = std.os.linux.connect(fd, @ptrCast(&addr), @sizeOf(sys.sockaddr.in));
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.ConnectFailed;
+    return fd;
+}
+
+fn acceptPending(server: *EpollServer, connections: usize) void {
+    for (0..connections) |_| server.acceptConnection();
+}
+
+test "a connection refused for an exhausted buffer pool gives its slot back" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    var clients: [BUFFER_POOL_SIZE + 100]sys.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |fd| sys.close(fd);
+
+    for (0..server.buf_pool_size) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+    acceptPending(server, opened);
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+    const slots_with_pool_full = server.free_slot_count;
+
+    for (0..100) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+    acceptPending(server, 100);
+
+    try std.testing.expectEqual(slots_with_pool_full, server.free_slot_count);
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+}
+
+test "a connection epoll refuses gives its slot and buffer back" {
+    const server = try plainTestServer();
+    defer server.destroy();
+
+    const not_pollable = try sys.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const slots_before = server.free_slot_count;
+    const buffers_before = server.free_count;
+
+    const free = server.findFreeSlot().?;
+    server.setupConnection(not_pollable, free.conn, free.idx, server.acquireBuffer().?);
+
+    try std.testing.expectEqual(slots_before, server.free_slot_count);
+    try std.testing.expectEqual(buffers_before, server.free_count);
+    try std.testing.expect(!server.fd_to_slot.contains(not_pollable));
+}
+
+fn socketPair() ![2]sys.fd_t {
+    var fds: [2]sys.fd_t = undefined;
+    const rc = std.os.linux.socketpair(sys.AF.UNIX, sys.SOCK.STREAM | sys.SOCK.NONBLOCK | sys.SOCK.CLOEXEC, 0, &fds);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SocketPairFailed;
+    return fds;
+}
+
+fn injectConnection(server: *EpollServer, fd: sys.fd_t, phase: connection.Phase) !*connection.Connection {
+    const free = server.findFreeSlot().?;
+    free.conn.fd = fd;
+    free.conn.buf = server.acquireBuffer().?;
+    free.conn.phase = phase;
+    free.conn.last_activity = sys.timestamp();
+    try server.fd_to_slot.put(fd, free.idx);
+    var ev = sys.epoll_event{
+        .events = sys.EPOLL.IN | sys.EPOLL.ET | sys.EPOLL.HUP | sys.EPOLL.ERR,
+        .data = .{ .fd = fd },
+    };
+    try sys.epollCtl(server.epoll_fd, sys.EPOLL.CTL_ADD, fd, &ev);
+    return free.conn;
+}
+
+test "a connection that stops reading its response is swept after the timeout" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+
+    const conn = try injectConnection(server, pair[0], .writing_response);
+    conn.response_len = 16;
+    conn.last_activity = sys.timestamp() - CONNECTION_TIMEOUT_S - 1;
+
+    server.sweepIdleConnections();
+
+    try std.testing.expect(!server.fd_to_slot.contains(pair[0]));
+    try std.testing.expectEqual(server.buf_pool_size, server.free_count);
+}
+
+test "a client that trickles partial request bytes is still swept after the timeout" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+
+    const conn = try injectConnection(server, pair[0], .reading_request);
+    conn.last_activity = sys.timestamp() - CONNECTION_TIMEOUT_S - 1;
+
+    _ = try sys.write(pair[1], "x");
+    server.handleEvent(pair[0], sys.EPOLL.IN);
+    server.sweepIdleConnections();
+
+    try std.testing.expect(!server.fd_to_slot.contains(pair[0]));
+}
+
+test "a full buffer pool evicts the longest-idle connection to admit a newcomer" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    var clients: [BUFFER_POOL_SIZE + 1]sys.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |fd| sys.close(fd);
+
+    for (0..server.buf_pool_size) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+    acceptPending(server, opened);
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+
+    const now = sys.timestamp();
+    var longest_idle_fd: sys.fd_t = -1;
+    for (&server.connections) |*c| {
+        if (!c.isActive()) continue;
+        c.last_activity = now - 5;
+        if (longest_idle_fd == -1) {
+            c.phase = .writing_response;
+            c.last_activity = now - 20;
+            longest_idle_fd = c.fd;
+        }
+    }
+
+    clients[opened] = try connectLoopback(port);
+    opened += 1;
+    server.acceptConnection();
+
+    try std.testing.expect(!server.fd_to_slot.contains(longest_idle_fd) or server.findConnection(longest_idle_fd).?.last_activity != now - 20);
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+    try std.testing.expectEqual(server.buf_pool_size, server.fd_to_slot.count());
+}
+
+const EchoHandler = struct {
+    const frame_len = 8;
+
+    fn processFrames(_: *anyopaque, conn: *connection.Connection) void {
+        const bp = conn.buf.?;
+        if (conn.bytes_read < frame_len) return;
+        @memcpy(bp.response_buf[0..frame_len], bp.request_buf[0..frame_len]);
+        conn.response_len = frame_len;
+        std.mem.copyForwards(u8, bp.request_buf[0 .. conn.bytes_read - frame_len], bp.request_buf[frame_len..conn.bytes_read]);
+        conn.bytes_read -= frame_len;
+    }
+};
+
+fn echoTestServer() !*EpollServer {
+    return parkTestServer(.{
+        .process_frames = EchoHandler.processFrames,
+        .header_size = EchoHandler.frame_len,
+    });
+}
+
+fn drainClient(fd: sys.fd_t) usize {
+    var total: usize = 0;
+    var buf: [4096]u8 = undefined;
+    for (0..1024) |_| {
+        const n = sys.read(fd, &buf) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    return total;
+}
+
+test "a pipelining client is served a bounded number of responses per wakeup, then resumed" {
+    const server = try echoTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+    _ = try injectConnection(server, pair[0], .reading_request);
+
+    const pipelined = 200;
+    const requests: [pipelined * EchoHandler.frame_len]u8 = @splat('r');
+    try std.testing.expectEqual(requests.len, try sys.write(pair[1], &requests));
+
+    server.handleEvent(pair[0], sys.EPOLL.IN);
+    server.flushBinaryWrites();
+    const first_wakeup = drainClient(pair[1]);
+    try std.testing.expect(first_wakeup > 0);
+    try std.testing.expect(first_wakeup <= 32 * EchoHandler.frame_len);
+
+    var delivered = first_wakeup;
+    var events: [MAX_EVENTS]sys.epoll_event = undefined;
+    for (0..pipelined) |_| {
+        if (delivered == requests.len) break;
+        const n = try sys.epollWait(server.epoll_fd, &events, 0);
+        try std.testing.expectEqual(@as(usize, 1), n);
+        try std.testing.expect(events[0].events & sys.EPOLL.OUT != 0);
+        server.handleEvent(events[0].data.fd, events[0].events);
+        delivered += drainClient(pair[1]);
+    }
+    try std.testing.expectEqual(requests.len, delivered);
+}
+
+test "one readiness event on the listen socket accepts a bounded number of connections" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    const pending = 100;
+    var clients: [pending]sys.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |fd| sys.close(fd);
+    for (0..pending) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+
+    server.acceptConnection();
+    const first_event = server.buf_pool_size - server.free_count;
+    try std.testing.expect(first_event > 0);
+    try std.testing.expect(first_event < pending);
+
+    for (0..pending) |_| {
+        if (server.buf_pool_size - server.free_count == pending) break;
+        server.acceptConnection();
+    }
+    try std.testing.expectEqual(@as(u32, pending), server.buf_pool_size - server.free_count);
+}
+
+test "a stale event for an fd closed earlier in the batch never reaches a connection that reused the fd" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    var peers: [BUFFER_POOL_SIZE]sys.fd_t = undefined;
+    var peer_count: usize = 0;
+    defer for (peers[0..peer_count]) |fd| sys.close(fd);
+
+    const now = sys.timestamp();
+    var victim_fd: sys.fd_t = -1;
+    var victim_peer_index: usize = 0;
+    for (0..server.buf_pool_size) |i| {
+        const pair = try socketPair();
+        peers[peer_count] = pair[1];
+        peer_count += 1;
+        const conn = try injectConnection(server, pair[0], .reading_request);
+        conn.last_activity = now - 5;
+        if (i == 0) {
+            conn.last_activity = now - 20;
+            victim_fd = pair[0];
+            victim_peer_index = peer_count - 1;
+        }
+    }
+
+    const first_newcomer = try connectLoopback(port);
+    defer sys.close(first_newcomer);
+    const second_newcomer = try connectLoopback(port);
+    defer sys.close(second_newcomer);
+
+    var fillers: [65536]sys.fd_t = undefined;
+    var filler_count: usize = 0;
+    defer for (fillers[0..filler_count]) |fd| sys.close(fd);
+    for (0..fillers.len) |_| {
+        const fd = try sys.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (fd > victim_fd) {
+            sys.close(fd);
+            break;
+        }
+        fillers[filler_count] = fd;
+        filler_count += 1;
+    }
+
+    sys.close(peers[victim_peer_index]);
+    peers[victim_peer_index] = peers[peer_count - 1];
+    peer_count -= 1;
+
+    const batch = [_]sys.epoll_event{
+        .{ .events = sys.EPOLL.IN, .data = .{ .fd = server.listen_fd } },
+        .{ .events = sys.EPOLL.IN | sys.EPOLL.HUP, .data = .{ .fd = victim_fd } },
+    };
+    try std.testing.expect(!server.dispatchEvents(&batch, -1));
+
+    try std.testing.expectEqual(server.buf_pool_size, server.fd_to_slot.count());
+}
+
+test "the buffer pool per reactor does not grow with thread_count" {
+    var ctx: u8 = 0;
+    const server = try EpollServer.create(std.testing.allocator, &ctx, .{
+        .process_frames = ParkTestHandler.processFrames,
+        .header_size = 8,
+    }, .{ .port = 0, .thread_count = 16 });
+    defer server.destroy();
+
+    try std.testing.expectEqual(@as(u32, BUFFER_POOL_SIZE), server.buf_pool_size);
+}
+
+test "a client that half-closes after sending its request still gets the response" {
+    const server = try echoTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+    _ = try injectConnection(server, pair[0], .reading_request);
+
+    const requests: [2 * EchoHandler.frame_len]u8 = @splat('h');
+    try std.testing.expectEqual(requests.len, try sys.write(pair[1], &requests));
+    _ = std.os.linux.shutdown(pair[1], std.os.linux.SHUT.WR);
+
+    server.handleEvent(pair[0], sys.EPOLL.IN);
+    server.flushBinaryWrites();
+
+    try std.testing.expectEqual(requests.len, drainClient(pair[1]));
+    try std.testing.expect(!server.fd_to_slot.contains(pair[0]));
 }
