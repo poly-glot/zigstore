@@ -342,4 +342,14 @@ test "once a WAL flush has failed the store refuses further commits" {
 
     try std.testing.expectError(error.WalFlushFailed, commit(TestRecord, store, 1, .{ .id = 2, .value = 1 }, store, serializeTestRecord, applyTestRecord));
     try std.testing.expectEqual(@as(u64, 1), store.wal_writer.?.getSequence());
+
+    // The failure was faked and lost nothing, so it is undone before `deinit`: a real one makes
+    // the closing checkpoint refuse to truncate the WAL, and log that as an error.
+    {
+        const w = &store.wal_writer.?;
+        w.lock.lockUncancelable(std.testing.io);
+        defer w.lock.unlock(std.testing.io);
+        w.fsync_failed = false;
+        w.flush_failed_pub.store(false, .release);
+    }
 }
