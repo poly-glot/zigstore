@@ -98,9 +98,17 @@ const MAX_STREAM_DATA_LEN: u32 = 16 * 1024 * 1024;
 /// a corrupt or hostile stream and is refused before any disk is claimed.
 const MAX_BASE_BACKUP_LEN: u64 = @as(u64, page.INVALID_PAGE) * page.PAGE_SIZE;
 
+/// The shortest `store.dat` a base backup may announce: its header page. `Store.init` writes and
+/// syncs page 0 before anything else and nothing truncates the file, so every store a leader can
+/// copy holds it. Nothing tighter holds for every store: a crash while a page is appended can
+/// leave a partial page at the end, which a reopen ignores, and the snapshot meta's `page_count`
+/// is read after the copy is taken, so a later checkpoint can raise it past the copy.
+const MIN_BASE_BACKUP_LEN: u64 = page.PAGE_SIZE;
+
 comptime {
     // `fallocate` takes the reservation as a signed offset.
     std.debug.assert(MAX_BASE_BACKUP_LEN <= std.math.maxInt(i64));
+    std.debug.assert(MIN_BASE_BACKUP_LEN < MAX_BASE_BACKUP_LEN);
 }
 
 const MAX_FOLLOWER_SLOTS = 64;
@@ -1073,7 +1081,8 @@ pub const BaseBackupInfo = struct {
 /// sync `data_dir`; a failed transfer leaves the replica's existing files untouched. The
 /// replica needs free space for its old store and the new one together; the announced length
 /// is reserved before streaming and a short disk returns `error.NoSpaceLeft`. A length beyond
-/// the largest store the engine can address (about 64 TiB) returns `error.BadFrame`. Returns
+/// the largest store the engine can address (about 64 TiB), or shorter than its header page,
+/// returns `error.BadFrame`. Returns
 /// the backup's WAL sequence. Call it with no
 /// store open on `data_dir`; opening the store afterwards resumes the WAL sequence from the
 /// snapshot metadata, so a `Receiver.start` continues streaming exactly past the base.
@@ -1116,6 +1125,9 @@ pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig
 
     const store_len = try readLen(fd);
     if (store_len > MAX_BASE_BACKUP_LEN) return error.BadFrame;
+    // An empty or truncated store announced with its honest CRC would otherwise pass every check
+    // and replace the replica's store, deleting its WAL with it.
+    if (store_len < MIN_BASE_BACKUP_LEN) return error.BadFrame;
 
     errdefer dir.deleteFile(io, "store.dat.part") catch {};
     try receiveFile(io, fd, dir, "store.dat.part", store_len);
@@ -1207,6 +1219,7 @@ fn sendFile(io: Io, fd: sys.fd_t, path: []const u8) !void {
 
 fn receiveFile(io: Io, fd: sys.fd_t, dir: Io.Dir, name: []const u8, len: u64) !void {
     std.debug.assert(len <= MAX_BASE_BACKUP_LEN);
+    std.debug.assert(len >= MIN_BASE_BACKUP_LEN);
     const file = try dir.createFile(io, name, .{ .truncate = true });
     defer file.close(io);
 
@@ -2087,15 +2100,31 @@ const TruncatingLeader = struct {
     fn serveHalfABackup(self: *TruncatingLeader) void {
         const fd = sys.accept4(self.listen_fd, null, null, sys.SOCK.CLOEXEC) catch return;
         defer sys.close(fd);
-        var req: [@sizeOf(HandshakeRequest)]u8 = undefined;
-        readFull(fd, &req) catch return;
-        Hub.respond(fd, .accepted, 7);
-        writeLen(fd, self.meta.len) catch return;
-        writeFull(fd, &self.meta) catch return;
-        writeCrc(fd, std.hash.crc.Crc32.hash(&self.meta)) catch return;
-        writeLen(fd, self.store_len) catch return;
+        self.sendMetaAndLength(fd) catch return;
         const junk: [100 * 1024]u8 = @splat(0xAB);
         writeFull(fd, &junk) catch return;
+    }
+
+    /// Sends a complete backup of `store_len` junk bytes (at most a page) with their honest CRC,
+    /// so only the length itself can make the replica refuse it.
+    fn serveShortBackup(self: *TruncatingLeader) void {
+        const fd = sys.accept4(self.listen_fd, null, null, sys.SOCK.CLOEXEC) catch return;
+        defer sys.close(fd);
+        self.sendMetaAndLength(fd) catch return;
+        const junk: [page.PAGE_SIZE]u8 = @splat(0xAB);
+        const body = junk[0..@intCast(self.store_len)];
+        writeFull(fd, body) catch return;
+        writeCrc(fd, std.hash.crc.Crc32.hash(body)) catch return;
+    }
+
+    fn sendMetaAndLength(self: *TruncatingLeader, fd: sys.fd_t) !void {
+        var req: [@sizeOf(HandshakeRequest)]u8 = undefined;
+        try readFull(fd, &req);
+        Hub.respond(fd, .accepted, 7);
+        try writeLen(fd, self.meta.len);
+        try writeFull(fd, &self.meta);
+        try writeCrc(fd, std.hash.crc.Crc32.hash(&self.meta));
+        try writeLen(fd, self.store_len);
     }
 };
 
@@ -2216,6 +2245,51 @@ test "a base backup announcing more than the largest store is refused before any
         thread.join();
 
         try std.testing.expectError(error.BadFrame, result);
+        try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
+    }
+}
+
+test "a base backup shorter than a store's header page is refused and the replica keeps its store" {
+    // Goal: an empty or truncated store announced with its honest CRC must not replace the
+    // replica's store or delete its WAL. Method: build a replica store, have a fake leader send a
+    // complete backup of 0 bytes and of one byte short of a page, each with its matching CRC, and
+    // check the fetch fails with BadFrame and leaves store.dat and wal.bin as they were.
+    const allocator = std.testing.allocator;
+    const lengths = [_]u64{ 0, page.PAGE_SIZE - 1 };
+    for (lengths) |store_len| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmpDirPath(allocator, &tmp);
+        defer allocator.free(dir);
+
+        {
+            const store = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+            defer store.deinit();
+            for (1..6) |i| try commitTestRecord(store, i, 1);
+        }
+        const store_size = try fileSizeIn(dir, "store.dat");
+        const wal_size = try fileSizeIn(dir, "wal.bin");
+
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+        defer server.deinit(std.testing.io);
+        var leader = TruncatingLeader{ .listen_fd = server.socket.handle, .meta = undefined, .store_len = store_len };
+        const header = snapshot.SnapshotHeader{ .wal_sequence = 7, .timestamp = 0, .page_count = 1 };
+        @memcpy(&leader.meta, std.mem.asBytes(&header));
+        const thread = try std.Thread.spawn(.{}, TruncatingLeader.serveShortBackup, .{&leader});
+
+        const cfg = ReceiverConfig{
+            .leader_address = .{ 127, 0, 0, 1 },
+            .leader_port = server.socket.address.getPort(),
+            .replica_name = "r",
+            .ack_timeout_ms = 1500,
+        };
+        const result = fetchBaseBackup(std.testing.io, allocator, cfg, dir);
+        thread.join();
+
+        try std.testing.expectError(error.BadFrame, result);
+        try std.testing.expectEqual(store_size, try fileSizeIn(dir, "store.dat"));
+        try std.testing.expectEqual(wal_size, try fileSizeIn(dir, "wal.bin"));
         try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
     }
 }
