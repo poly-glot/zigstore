@@ -3,6 +3,12 @@
 //! that appends each entry to the replica's own WAL, applies it through a consumer-supplied
 //! hook, and acks durability back to the leader.
 //!
+//! **Experimental.** The port carries no encryption and no leader authentication, quorum
+//! acks are taken on the follower's word, and the handshake cannot tell a follower whose
+//! WAL diverged from the leader's below the leader's position (there are no timeline ids):
+//! re-seed a former leader with `fetchBaseBackup`, never rejoin it on its own WAL. The hub
+//! binds loopback by default; keep the port on a trusted network.
+//!
 //! The engine ships mechanism only. Leader election and fencing belong to the consumer
 //! (e.g. a Kubernetes Lease): fence the old leader before calling `promote` on a replica.
 //! Synchronous replication is opt-in via the store-owned `CommitGate` — pass
@@ -225,13 +231,13 @@ pub const ReplicaHost = struct {
     apply_entry: *const fn (ctx: *anyopaque, entry: wal_replay.ReplayEntry) anyerror!void,
 };
 
-/// Leader listener configuration. `port = 0` binds an ephemeral port (read it back via
-/// `Hub.port()`). `sync_standbys = 0` keeps replication asynchronous; `n > 0` advances
+/// Leader listener configuration. The hub binds loopback by default; `port = 0` binds an
+/// ephemeral port (read it back via `Hub.port()`). `sync_standbys = 0` keeps replication asynchronous; `n > 0` advances
 /// `commit_gate` to the n-th highest follower durable ack. The gate pointer must outlive
 /// the hub — pass `Store.syncGate()` (store-owned) and wire the same pointer into
 /// `Store.setCommitGate` to make commits wait on it.
 pub const HubConfig = struct {
-    bind_address: [4]u8 = .{ 0, 0, 0, 0 },
+    bind_address: [4]u8 = .{ 127, 0, 0, 1 },
     port: u16 = 0,
     sync_standbys: u8 = 0,
     commit_gate: ?*CommitGate = null,
@@ -1753,4 +1759,9 @@ test "a reaped follower does not block the next registration" {
     try readFull(conn2.socket.handle, &resp_buf);
     const resp = std.mem.bytesToValue(HandshakeResponse, &resp_buf);
     try std.testing.expectEqual(@intFromEnum(HandshakeStatus.accepted), resp.status);
+}
+
+test "a hub binds loopback unless told otherwise" {
+    const cfg = HubConfig{};
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, cfg.bind_address);
 }

@@ -7,6 +7,10 @@ manual promotion. Tier 2b of the scaling roadmap; it also builds Tier 1's substr
 
 ## What the engine ships, and what it deliberately does not
 
+Replication is **experimental**: the port is unencrypted and the leader is not
+authenticated to the follower, quorum acks are taken on the follower's word, and the hub
+binds loopback by default. Keep the port on a trusted network.
+
 The engine ships **mechanism**: the `Hub` (leader), the `Receiver` (follower), the
 `CommitGate` (quorum), the WAL retain floor, and `read_only` + `promote()`/`demote()` +
 status on the generated store. **Election and fencing stay with the consumer** — a
@@ -128,10 +132,13 @@ order of operations, and the order is what makes it safe:
    a receiver is live, so a local commit can never interleave with streamed appends in the
    same WAL.
 4. **Re-point traffic** (the writer Service selector / the TS router's leader transport).
-5. **Re-join the old leader as a standby, never as a writer.** If it accepted any write the
-   new leader never saw, its handshake fails `diverged` — wipe its `data_dir`, re-seed with
-   `fetchBaseBackup`, and start a `Receiver`. The diverged verdict is the engine's last
-   line of defense, not the fencing mechanism.
+5. **Re-join the old leader as a standby, never as a writer, and always from a fresh base
+   backup:** wipe its `data_dir`, re-seed with `fetchBaseBackup`, and start a `Receiver`.
+   Never restart it as a `Receiver` on its own WAL. Its handshake fails `diverged` only
+   while its LSN is above the new leader's; once the new leader has passed it, a WAL tail
+   the new leader never saw (normal under asynchronous replication) is accepted and
+   streamed over, and the two stores silently differ. There are no timeline ids to catch
+   that.
 
 ## Wire format (version 1)
 
