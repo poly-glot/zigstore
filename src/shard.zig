@@ -31,6 +31,7 @@ const std = @import("std");
 const Io = std.Io;
 const engine = @import("engine.zig");
 const commitOne = @import("commit.zig").commit;
+const btree = @import("btree/btree.zig");
 
 /// The routing-hash identifier recorded in `shardset.meta`. A reopen against a different
 /// algorithm fails with `error.ShardHashMismatch`. Bump only if the routing hash changes — a
@@ -184,7 +185,8 @@ pub fn ShardSet(comptime Store: type) type {
         /// serialize, WAL-append, apply in WAL-sequence order, and wait until durable. `key` MUST
         /// be the canonical key the record is stored and read under (see the module contract).
         /// `apply_fn` receives the destination shard `*Store` as its `ctx`. Different keys commit
-        /// concurrently on different shards; same-key commits serialize within their shard.
+        /// concurrently on different shards; same-key commits serialize within their shard. A
+        /// `key` longer than `MAX_KEY_LEN` returns `error.KeyTooLarge` before anything is appended.
         pub fn commit(
             self: *Self,
             comptime Record: type,
@@ -194,6 +196,9 @@ pub fn ShardSet(comptime Store: type) type {
             serialize_fn: *const fn (std.mem.Allocator, Record) anyerror![]u8,
             apply_fn: *const fn (ctx: *anyopaque, Record) anyerror!void,
         ) !void {
+            // No tree can hold the key, and once appended the record would fail again on every
+            // recovery that replays it, so refuse it while the WAL is untouched.
+            if (key.len > btree.MAX_KEY_LEN) return error.KeyTooLarge;
             const shard = self.shardFor(key);
             return commitOne(Record, shard, op_code, record, shard, serialize_fn, apply_fn);
         }
@@ -382,6 +387,28 @@ test "a committed key is stored in exactly the shard it routes to" {
             }
         }
     }
+}
+
+test "a routing key over MAX_KEY_LEN is refused before anything reaches a shard's WAL" {
+    // Goal: the canonical key of a record no tree can hold must fail at the commit, not at a later
+    // apply, drain or replay. Method: commit under a key one byte over the limit (the record
+    // itself applies cleanly), expect KeyTooLarge, and check that no shard's WAL took a sequence.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+
+    const set = try openTestSet(allocator, dir, 2);
+    defer set.deinit();
+
+    const long_key: [btree.MAX_KEY_LEN + 1]u8 = @splat('k');
+    const record = TestRecord{ .key = 1, .val = 1 };
+    const result = set.commit(TestRecord, &long_key, 1, record, serializeTestRecord, applyTestRecord);
+    try std.testing.expectError(error.KeyTooLarge, result);
+    for (set.shards) |s| try std.testing.expectEqual(@as(u64, 0), s.wal_writer.?.getSequence());
+
+    try set.commit(TestRecord, long_key[0..btree.MAX_KEY_LEN], 1, record, serializeTestRecord, applyTestRecord);
 }
 
 test "reopen with the same shard_count preserves the partitioning and finds every key" {

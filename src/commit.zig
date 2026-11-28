@@ -66,6 +66,11 @@ pub const CommitCompletion = struct {
 /// state from what is actually durable. Before appending, the commit also pulls the page
 /// cache's pressure valve (`store.relieveDirtyPressure()`) so a write burst between two
 /// checkpointer ticks cannot exhaust the no-steal cache.
+///
+/// The record is opaque, so the engine cannot check the rows `apply_fn` will write. Check keys
+/// and values against `MAX_KEY_LEN` and `MAX_VALUE_LEN` in `serialize_fn`, or before the call:
+/// `serialize_fn` runs before the append, so its error leaves the WAL untouched, while a row that
+/// `apply_fn` refuses after the append is replayed, and refused again, by every recovery.
 pub fn commitSeq(
     comptime Record: type,
     store: anytype,
