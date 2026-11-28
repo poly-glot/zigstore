@@ -67,6 +67,8 @@ pub const KeyKind = engine.KeyKind;
 pub const Engine = engine.Engine;
 pub const BPlusTree = engine.BPlusTree;
 pub const BTreeError = @import("btree/btree.zig").BTreeError;
+/// The longest key `BPlusTree.insert` accepts; a longer one returns `error.KeyTooLarge`.
+pub const MAX_KEY_LEN = @import("btree/btree.zig").MAX_KEY_LEN;
 pub const MemTable = engine.MemTable;
 pub const ReplayEntry = engine.ReplayEntry;
 pub const Worker = engine.Worker;

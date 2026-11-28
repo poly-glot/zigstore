@@ -25,6 +25,7 @@ const wal_replay = @import("wal_replay.zig");
 const snapshot = @import("snapshot.zig");
 const replication = @import("replication.zig");
 const commit = @import("commit.zig");
+const btree_mod = @import("btree/btree.zig");
 const TimedCondition = @import("timed_condition.zig").TimedCondition;
 
 /// The paged B+Tree backing one index (point ops + range scans over byte keys/values).
@@ -1618,7 +1619,7 @@ test "recover truncates the WAL after its post-replay checkpoint" {
     try expectKeyPresent(store, 5, true);
 }
 
-test "range scan returns a key longer than 256 bytes intact because insert accepts any key up to BODY_SIZE" {
+test "range scan returns a key of the maximum length intact and insert refuses a longer one" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1626,17 +1627,18 @@ test "range scan returns a key longer than 256 bytes intact because insert accep
     const store = try openTestStore(allocator, &tmp);
     defer closeTestStore(store);
 
-    var long_key: [406]u8 = undefined;
+    var long_key: [btree_mod.MAX_KEY_LEN + 1]u8 = undefined;
     @memset(&long_key, 'k');
     try store.tree("by_slug").insert("a", "short");
-    try store.tree("by_slug").insert(&long_key, "long");
+    try std.testing.expectError(error.KeyTooLarge, store.tree("by_slug").insert(&long_key, "long"));
+    try store.tree("by_slug").insert(long_key[0..btree_mod.MAX_KEY_LEN], "long");
 
     var iter = try store.tree("by_slug").rangeScan("a", null);
     defer iter.deinit();
     const first = (try iter.next()).?;
     try std.testing.expectEqualSlices(u8, "a", first.key);
     const second = (try iter.next()).?;
-    try std.testing.expectEqualSlices(u8, &long_key, second.key);
+    try std.testing.expectEqualSlices(u8, long_key[0..btree_mod.MAX_KEY_LEN], second.key);
     try std.testing.expectEqualSlices(u8, "long", second.value);
     try std.testing.expectEqual(@as(?@TypeOf(first), null), try iter.next());
 }

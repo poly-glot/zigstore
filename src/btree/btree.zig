@@ -12,6 +12,10 @@ const MAX_DEPTH = 32;
 
 pub const MAX_ENTRIES_PER_PAGE = page.BODY_SIZE / @sizeOf(page.SlotEntry);
 
+/// The longest key `insert` accepts. A split promotes a key into the parent through a buffer of
+/// this length, so a longer key could make a split fail after it had already rewritten a page.
+pub const MAX_KEY_LEN: u32 = 256;
+
 pub const SPLIT_BUF_SIZE = page.PAGE_SIZE * 2;
 
 pub const Range = struct { off: usize, len: u32 };

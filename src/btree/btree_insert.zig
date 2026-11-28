@@ -19,6 +19,8 @@ const slotsFromPage = btree.slotsFromPage;
 const isLeaf = btree.isLeaf;
 
 pub fn insert(self: *BPlusTree, key: []const u8, value: []const u8) !void {
+    if (key.len > btree.MAX_KEY_LEN) return BTreeError.KeyTooLarge;
+
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
 
@@ -209,6 +211,13 @@ fn splitLeaf(self: *BPlusTree, leaf_id: PageId, key: []const u8, value: []const 
         return BTreeError.Corrupted;
     }
 
+    // `insert` refuses long keys, but a page written before that limit may hold one. Refuse to
+    // promote it here, before either page changes, rather than after the leaf is rewritten.
+    const median_len = key_ranges[mid].len;
+    if (median_len > btree.MAX_KEY_LEN) return BTreeError.KeyTooLarge;
+    var median_buf: [btree.MAX_KEY_LEN]u8 = undefined;
+    @memcpy(median_buf[0..median_len], data_buf[key_ranges[mid].off..][0..median_len]);
+
     const old_right_sibling = pg.header.right_sibling;
 
     const right_id = try self.free_list.allocPage();
@@ -256,14 +265,6 @@ fn splitLeaf(self: *BPlusTree, leaf_id: PageId, key: []const u8, value: []const 
     }
 
     right_pg.header.right_sibling = old_right_sibling;
-
-    const median_right_slots = slotsFromConstPage(right_pg);
-    const median_key = page.getKeyAt(right_pg, median_right_slots[0]);
-
-    var median_buf: [256]u8 = undefined;
-    if (median_key.len > median_buf.len) return BTreeError.Corrupted;
-    const median_len = median_key.len;
-    @memcpy(median_buf[0..median_len], median_key);
 
     self.cache.unpinPage(leaf_id);
     self.cache.unpinPage(right_id);
@@ -396,9 +397,9 @@ fn splitInternal(self: *BPlusTree, node_id: PageId, new_key: []const u8, new_lef
     if (mid == 0) mid = 1;
     if (mid >= total) mid = total - 1;
 
-    var median_buf: [256]u8 = undefined;
+    var median_buf: [btree.MAX_KEY_LEN]u8 = undefined;
     const median_len = key_ranges[mid].len;
-    if (median_len > median_buf.len) return BTreeError.Corrupted;
+    if (median_len > median_buf.len) return BTreeError.KeyTooLarge;
     @memcpy(median_buf[0..median_len], data_buf[key_ranges[mid].off..][0..median_len]);
 
     const right_id = try self.free_list.allocPage();
@@ -636,4 +637,80 @@ test "stress: 150k inserts of variable-length slug-path-shaped keys" {
     }
 
     try std.testing.expect(tree.entry_count == N);
+}
+
+fn openTestTree(tmp: *std.testing.TmpDir, cache: *page_cache.PageCache, fl: *freelist.FreeList, frames: usize) !std.Io.File {
+    const file = try tmp.dir.createFile(std.testing.io, "tree.db", .{ .read = true });
+    errdefer file.close(std.testing.io);
+    try file.setLength(std.testing.io, page.PAGE_SIZE);
+    cache.* = try page_cache.PageCache.init(std.testing.io, std.testing.allocator, file, frames);
+    fl.* = freelist.FreeList.init(std.testing.io, cache, INVALID_PAGE);
+    return file;
+}
+
+fn longTestKey(buffer: *[300]u8, i: u32) []const u8 {
+    @memset(buffer, 'k');
+    std.mem.writeInt(u32, buffer[296..300], i, .big);
+    return buffer[0..300];
+}
+
+test "insert refuses a key over MAX_KEY_LEN before changing the tree" {
+    // Goal: a key the split cannot promote must be refused up front, never half-inserted.
+    // Method: insert enough 300-byte keys to force splits and check that each is refused and
+    // that the short keys already in the tree stay searchable and counted.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: page_cache.PageCache = undefined;
+    var fl: freelist.FreeList = undefined;
+    const file = try openTestTree(&tmp, &cache, &fl, 1024);
+    defer file.close(std.testing.io);
+    defer cache.deinit();
+    var tree = BPlusTree.init(std.testing.io, &cache, &fl, INVALID_PAGE);
+
+    try tree.insert("a", "1");
+    try tree.insert("z", "2");
+    var buffer: [300]u8 = undefined;
+    for (0..200) |i| {
+        try std.testing.expectError(error.KeyTooLarge, tree.insert(longTestKey(&buffer, @intCast(i)), "v"));
+    }
+    var value_buffer: [16]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, "1", (try tree.search("a", &value_buffer)).?);
+    try std.testing.expectEqualSlices(u8, "2", (try tree.search("z", &value_buffer)).?);
+    try std.testing.expectEqual(@as(u64, 2), tree.entry_count);
+}
+
+test "a split that would promote a legacy key over MAX_KEY_LEN fails before rewriting the leaf" {
+    // Goal: a leaf written before the key limit existed must survive a split that cannot
+    // promote its median. Method: fill a leaf with 300-byte keys directly through the page API,
+    // insert a short key with a value too large for the space left, which forces a split, and
+    // check every original key is still found.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: page_cache.PageCache = undefined;
+    var fl: freelist.FreeList = undefined;
+    const file = try openTestTree(&tmp, &cache, &fl, 1024);
+    defer file.close(std.testing.io);
+    defer cache.deinit();
+
+    const leaf_id = try fl.allocPage();
+    var buffer: [300]u8 = undefined;
+    var planted: u32 = 0;
+    {
+        const pg = try cache.getPageMut(leaf_id);
+        defer cache.unpinPage(leaf_id);
+        page.initLeaf(pg, leaf_id);
+        while (page.insertEntry(pg, longTestKey(&buffer, planted), "v", planted)) |_| {
+            planted += 1;
+        } else |_| {}
+    }
+    var tree = BPlusTree.init(std.testing.io, &cache, &fl, leaf_id);
+    tree.entry_count = planted;
+
+    const value: [400]u8 = @splat('v');
+    try std.testing.expectError(error.KeyTooLarge, tree.insert("a", &value));
+    var value_buffer: [16]u8 = undefined;
+    for (0..planted) |i| {
+        try std.testing.expect((try tree.search(longTestKey(&buffer, @intCast(i)), &value_buffer)) != null);
+    }
+    try std.testing.expectEqual(leaf_id, tree.root_page);
 }
