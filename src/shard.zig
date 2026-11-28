@@ -1,8 +1,7 @@
 //! A multi-sharded writer: partition an opaque byte keyspace across N independent `Store`
 //! instances so writes to different shards proceed in parallel instead of serializing through a
-//! single store's WAL-append lock, apply mutex, per-tree write lock, and free-list mutex. This
-//! is the in-process realization of the sharding tier in `scale.md` — N shards are N independent
-//! serialization domains, and aggregate write throughput rises with them.
+//! single store's WAL-append lock, apply mutex, per-tree write lock, and free-list mutex. N shards
+//! are N independent serialization domains, and aggregate write throughput rises with them.
 //!
 //! `ShardSet(Store)` composes over an already-generated `Engine(schema)` store type; it does not
 //! regenerate the data plane. Each shard is a full `Store` rooted at `data_dir/shard-<i>/` with

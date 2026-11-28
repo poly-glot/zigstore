@@ -71,10 +71,9 @@ so sharding is *slower*. The best single-store config (16,344) beats the best sh
 secondary indexes per record, heavier per-write work, or many concurrent writers contending the
 apply mutex. It does **not** raise throughput for `fdatasync`-bound writes on a single shared
 device, where the existing single-WAL group commit already saturates the device better than
-independent per-shard WALs. The production write-scale win of sharding (Tier 3b in
-[`scale.md`](../scale.md)) is the combination of apply parallelism **and** N independent
-devices/volumes/nodes — the second of which an in-process single-disk benchmark cannot exhibit,
-and which this report does not claim.
+independent per-shard WALs. The production write-scale win of sharding is the combination of
+apply parallelism **and** N independent devices/volumes/nodes — the second of which an
+in-process single-disk benchmark cannot exhibit, and which this report does not claim.
 
 Reproduce:
 

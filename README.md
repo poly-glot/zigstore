@@ -86,7 +86,7 @@ const zigstore = b.dependency("zigstore", .{
 exe_mod.addImport("zigstore", zigstore);
 ```
 
-Consume by tag once published. Never hand-edit the hash:
+Consume a release tag. Never hand-edit the hash:
 
 ```bash
 zig fetch --save "https://github.com/poly-glot/zigstore/archive/refs/tags/v3.0.1.tar.gz"
