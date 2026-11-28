@@ -1668,6 +1668,13 @@ test "range scan returns a key of the maximum length intact and insert refuses a
     try std.testing.expectEqual(@as(?@TypeOf(first), null), try iter.next());
 }
 
+// `MemTable.put` refuses a row its tree cannot hold, so a failing drain is staged by placing the
+// row in its shard directly, hashed the way `MemTable.getShard` hashes.
+fn stageUndrainableRow(mt: *MemTable, key: []const u8, value: []const u8) !void {
+    const shard = &mt.shards[std.hash.Wyhash.hash(0, key) % MEMTABLE_SHARDS];
+    try shard.front.map.put(key, .{ .value = value, .tombstone = false });
+}
+
 test "a drain that fails midway keeps the newest value visible and the retry drains it" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1681,7 +1688,8 @@ test "a drain that fails midway keeps the newest value visible and the retry dra
     @memset(oversized, 'o');
 
     try store.memtable("by_id").put(&codec.encodeU64(1), "one");
-    try store.memtable("by_id").put(&codec.encodeU64(2), oversized);
+    const undrainable_key = codec.encodeU64(2);
+    try stageUndrainableRow(store.memtable("by_id"), &undrainable_key, oversized);
     try std.testing.expectError(error.ValueTooLarge, store.drainMemtables());
 
     try std.testing.expectEqualSlices(u8, "one", store.memtable("by_id").get(&codec.encodeU64(1)).found);

@@ -67,9 +67,12 @@ pub const KeyKind = engine.KeyKind;
 pub const Engine = engine.Engine;
 pub const BPlusTree = engine.BPlusTree;
 pub const BTreeError = @import("btree/btree.zig").BTreeError;
-/// The longest key `BPlusTree.insert` accepts; a longer one returns `error.KeyTooLarge`.
+/// The longest key `BPlusTree.insert`, `MemTable.put` and `MemTable.putIfAbsent` accept; a
+/// longer one returns `error.KeyTooLarge`. The WAL record is opaque to the engine, so a consumer
+/// that applies after `commitSeq` appends must check its keys against this before committing.
 pub const MAX_KEY_LEN = @import("btree/btree.zig").MAX_KEY_LEN;
-/// The longest value `BPlusTree.insert` accepts; a longer one returns `error.ValueTooLarge`.
+/// The longest value `BPlusTree.insert`, `MemTable.put` and `MemTable.putIfAbsent` accept; a
+/// longer one returns `error.ValueTooLarge`. Check it before committing, as for `MAX_KEY_LEN`.
 pub const MAX_VALUE_LEN = @import("btree/btree.zig").MAX_VALUE_LEN;
 pub const MemTable = engine.MemTable;
 pub const ReplayEntry = engine.ReplayEntry;
