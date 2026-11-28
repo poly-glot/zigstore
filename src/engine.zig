@@ -462,11 +462,9 @@ pub fn Engine(comptime s: Schema) type {
                 @field(self.trees, idx.name).cache = &self.cache;
                 @field(self.trees, idx.name).free_list = &self.free_list;
             }
-            if (self.wal_writer) |*w| {
-                w.startFlusher() catch |err| {
-                    log.warn("WAL flusher start failed: {}", .{err});
-                };
-            }
+            // Without the flusher nothing makes an append durable before the next checkpoint, so
+            // every commit would stall; refuse to open instead.
+            if (self.wal_writer) |*w| try w.startFlusher();
 
             return self;
         }
@@ -1798,4 +1796,36 @@ test "cache sizes of 4096 MB and more are computed without overflow, and absurd 
     try std.testing.expectEqual(@as(u32, 262_144), try cachePageCount(4096));
     try std.testing.expectEqual(@as(u32, 1_048_576), try cachePageCount(16 * 1024));
     try std.testing.expectError(error.CacheSizeTooLarge, cachePageCount(std.math.maxInt(u32)));
+}
+
+fn mappedBytes() !u64 {
+    const file = try Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/statm", .{});
+    defer file.close(std.testing.io);
+    var buffer: [128]u8 = undefined;
+    const length = try file.readPositionalAll(std.testing.io, &buffer, 0);
+    var fields = std.mem.tokenizeScalar(u8, buffer[0..length], ' ');
+    const pages = try std.fmt.parseInt(u64, fields.next() orelse return error.BadStatm, 10);
+    return pages * std.heap.pageSize();
+}
+
+test "init fails when the WAL flusher thread cannot start" {
+    // Goal: a store whose flusher cannot run must not open, because every commit would then
+    // wait for the next checkpoint. Method: cap the address space a few MiB above what is mapped
+    // now, enough for the store but not for the flusher's 16 MiB stack, and open a store.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const limits = try std.posix.getrlimit(.AS);
+    const capped = (try mappedBytes()) + 12 * 1024 * 1024;
+    try std.posix.setrlimit(.AS, .{ .cur = capped, .max = limits.max });
+    const result = openTestStoreSized(allocator, &tmp, 1);
+    std.posix.setrlimit(.AS, limits) catch {};
+
+    if (result) |store| {
+        closeTestStore(store);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err != error.TestUnexpectedResult);
+    }
 }

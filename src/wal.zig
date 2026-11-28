@@ -216,11 +216,10 @@ pub const WalWriter = struct {
         if (self.notifier) |n| n.fire();
     }
 
+    /// Start the background flusher. The caller decides what a failure means, so it is returned,
+    /// not logged; `Engine.init` refuses to open a store without one.
     pub fn startFlusher(self: *WalWriter) !void {
-        self.flusher_thread = std.Thread.spawn(.{}, flusherLoop, .{self}) catch |err| {
-            log.err("Failed to spawn WAL flusher thread: {}", .{err});
-            return err;
-        };
+        self.flusher_thread = try std.Thread.spawn(.{}, flusherLoop, .{self});
     }
 
     pub fn deinit(self: *WalWriter) void {
