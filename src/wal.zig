@@ -270,7 +270,9 @@ pub const WalWriter = struct {
     }
 
     pub fn append(self: *WalWriter, op_code: u8, data: []const u8) !u64 {
-        if (data.len > std.math.maxInt(u32)) return error.Overflow;
+        // Recovery refuses a record above this bound, so acknowledging one would write a WAL
+        // the store cannot boot from. Refuse before a sequence is taken.
+        if (data.len > MAX_RECOVERY_DATA_LEN) return error.RecordTooLarge;
 
         const checksum = std.hash.crc.Crc32.hash(data);
 
@@ -1315,4 +1317,23 @@ test "a zeroed record header followed by more than a batch of valid records refu
     }
 
     try std.testing.expectError(error.WalCorrupt, WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false));
+}
+
+test "append refuses a record larger than recovery accepts, before taking a sequence" {
+    // Goal: append must never acknowledge a record that the open-time scan would call corrupt.
+    // Method: append one byte over the recovery bound, then a normal record, and check the
+    // oversized one failed without consuming a sequence.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    const oversized = try std.testing.allocator.alloc(u8, WalWriter.MAX_RECOVERY_DATA_LEN + 1);
+    defer std.testing.allocator.free(oversized);
+    @memset(oversized, 'b');
+
+    var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false);
+    defer writer.deinit();
+    try std.testing.expectError(error.RecordTooLarge, writer.append(test_op, oversized));
+    try std.testing.expectEqual(@as(u64, 1), try writer.append(test_op, "after"));
 }
