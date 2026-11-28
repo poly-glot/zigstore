@@ -20,6 +20,7 @@ const isLeaf = btree.isLeaf;
 
 pub fn insert(self: *BPlusTree, key: []const u8, value: []const u8) !void {
     if (key.len > btree.MAX_KEY_LEN) return BTreeError.KeyTooLarge;
+    if (value.len > btree.MAX_VALUE_LEN) return BTreeError.ValueTooLarge;
 
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -713,4 +714,33 @@ test "a split that would promote a legacy key over MAX_KEY_LEN fails before rewr
         try std.testing.expect((try tree.search(longTestKey(&buffer, @intCast(i)), &value_buffer)) != null);
     }
     try std.testing.expectEqual(leaf_id, tree.root_page);
+}
+
+test "an update with a value the tree cannot hold is refused and keeps the old value" {
+    // Goal: a failed update must leave the old value in place and say why it failed.
+    // Method: put a short value between two large neighbours, try to replace it with a value
+    // over MAX_VALUE_LEN, then replace it with one at the limit, which must succeed.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: page_cache.PageCache = undefined;
+    var fl: freelist.FreeList = undefined;
+    const file = try openTestTree(&tmp, &cache, &fl, 1024);
+    defer file.close(std.testing.io);
+    defer cache.deinit();
+    var tree = BPlusTree.init(std.testing.io, &cache, &fl, INVALID_PAGE);
+
+    const large: [5000]u8 = @splat('l');
+    try tree.insert("a", &large);
+    try tree.insert("b", "old");
+    try tree.insert("c", &large);
+
+    const huge: [16000]u8 = @splat('h');
+    try std.testing.expectError(error.ValueTooLarge, tree.insert("b", &huge));
+    var value_buffer: [page.PAGE_SIZE]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, "old", (try tree.search("b", &value_buffer)).?);
+    try std.testing.expectEqual(@as(u64, 3), tree.entry_count);
+
+    try tree.insert("b", huge[0..btree.MAX_VALUE_LEN]);
+    try std.testing.expectEqual(@as(usize, btree.MAX_VALUE_LEN), (try tree.search("b", &value_buffer)).?.len);
+    try std.testing.expectEqual(@as(u64, 3), tree.entry_count);
 }

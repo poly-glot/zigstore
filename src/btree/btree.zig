@@ -16,6 +16,16 @@ pub const MAX_ENTRIES_PER_PAGE = page.BODY_SIZE / @sizeOf(page.SlotEntry);
 /// this length, so a longer key could make a split fail after it had already rewritten a page.
 pub const MAX_KEY_LEN: u32 = 256;
 
+/// The longest value `insert` accepts. A leaf split balances bytes, so one half can exceed the
+/// other by up to one entry; when no entry is larger than a third of a page both halves always
+/// fit. An insert or update can then never fail for want of a valid split, which is what lets
+/// an update remove the old entry before placing the new one.
+pub const MAX_VALUE_LEN: u32 = page.BODY_SIZE / 3 - @sizeOf(page.SlotEntry) - MAX_KEY_LEN;
+
+comptime {
+    if (MAX_VALUE_LEN < 4096) @compileError("MAX_VALUE_LEN must admit a 4 KiB record");
+}
+
 pub const SPLIT_BUF_SIZE = page.PAGE_SIZE * 2;
 
 pub const Range = struct { off: usize, len: u32 };
