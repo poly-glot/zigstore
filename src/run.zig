@@ -88,6 +88,19 @@ fn countThreads() usize {
     return count;
 }
 
+/// A thread that `join` has just returned for can still be listed in /proc/self/task while
+/// it finishes exiting, so one read can count it. Poll until the count settles on `expected`,
+/// for at most about a second, so a reactor that was never stopped or joined still fails.
+fn awaitThreadCount(expected: usize) usize {
+    var count = countThreads();
+    for (0..500) |_| {
+        if (count == expected) break;
+        std.testing.io.sleep(.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
+        count = countThreads();
+    }
+    return count;
+}
+
 const StartupFailureProbe = struct {
     var threads_before_spawn: usize = 0;
     var threads_before_free: usize = 0;
@@ -101,7 +114,7 @@ const StartupFailureProbe = struct {
     }
 
     fn recordThreads(_: *anyopaque) void {
-        threads_before_free = countThreads();
+        threads_before_free = awaitThreadCount(threads_before_spawn);
     }
 };
 
@@ -130,7 +143,7 @@ const ShutdownHookProbe = struct {
 
     fn onShutdown(_: *anyopaque) void {
         _ = calls.fetchAdd(1, .acq_rel);
-        threads_at_hook = countThreads();
+        threads_at_hook = awaitThreadCount(threads_before_spawn);
     }
 };
 
