@@ -41,8 +41,10 @@ pub const ReleaseVerdict = enum {
 ///   - `header_size`: the minimum number of buffered bytes before a request
 ///     frame's length is known; the reactor calls `process_frames` only once
 ///     this many bytes have arrived.
-///   - `on_shutdown` (optional): invoked once with `ctx` when the primary
-///     reactor's event loop exits, for the application to flush durable state.
+///   - `on_shutdown` (optional): invoked once with `ctx` after every reactor has
+///     stopped, for the application to flush durable state: by `run` after it
+///     joins its reactors, or by a reactor built with `create` when its loop exits.
+///     Reactors built with `createMulti` never invoke it themselves.
 ///   - `release_check` (optional): the reactor calls it for each parked
 ///     connection when its doorbell rings, to decide whether the staged
 ///     response may now be written. Null means the consumer never parks.
@@ -67,6 +69,7 @@ pub const EpollServer = struct {
     doorbell_fd: sys.fd_t,
     parked_count: u32 = 0,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    invokes_shutdown_hook: bool,
     connections: [MAX_CONNECTIONS]connection.Connection,
 
     fd_to_slot: std.AutoHashMap(sys.fd_t, u16),
@@ -85,22 +88,30 @@ pub const EpollServer = struct {
     const Self = @This();
 
     /// Construct `count` reactors sharing `ctx` and `handler`; only the first
-    /// registers the shutdown pipe with its epoll instance.
+    /// registers the shutdown pipe with its epoll instance. None of them invokes
+    /// `handler.on_shutdown`: the caller does, once every reactor has stopped.
+    /// The connection buffers are committed here, `BUFFER_POOL_SIZE` pairs per reactor.
     pub fn createMulti(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig, count: u32) ![]*Self {
         const reactors = try allocator.alloc(*Self, count);
         errdefer allocator.free(reactors);
         for (reactors, 0..) |*rp, i| {
-            rp.* = try createOne(allocator, ctx, handler, config, i == 0);
+            rp.* = try createOne(allocator, ctx, handler, config, .{ .register_shutdown = i == 0, .invokes_shutdown_hook = false });
         }
         return reactors;
     }
 
-    /// Construct a single reactor that owns the shutdown-pipe registration.
+    /// Construct a single reactor that owns the shutdown-pipe registration and invokes
+    /// `handler.on_shutdown` when its loop exits.
     pub fn create(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig) !*Self {
-        return createOne(allocator, ctx, handler, config, true);
+        return createOne(allocator, ctx, handler, config, .{ .register_shutdown = true, .invokes_shutdown_hook = true });
     }
 
-    fn createOne(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig, register_shutdown: bool) !*Self {
+    const Role = struct {
+        register_shutdown: bool,
+        invokes_shutdown_hook: bool,
+    };
+
+    fn createOne(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig, role: Role) !*Self {
         const listen_fd = try sys.socket(
             sys.AF.INET,
             @as(u32, sys.SOCK.STREAM | sys.SOCK.NONBLOCK | sys.SOCK.CLOEXEC),
@@ -128,7 +139,7 @@ pub const EpollServer = struct {
         };
         try sys.epollCtl(epoll_fd, sys.EPOLL.CTL_ADD, listen_fd, &listen_event);
 
-        if (register_shutdown) {
+        if (role.register_shutdown) {
             const shutdown_fd = signal.getShutdownPipeFd();
             if (shutdown_fd != -1) {
                 var shutdown_event = sys.epoll_event{
@@ -168,6 +179,7 @@ pub const EpollServer = struct {
         server.doorbell_fd = doorbell_fd;
         server.parked_count = 0;
         server.stop_requested = .init(false);
+        server.invokes_shutdown_hook = role.invokes_shutdown_hook;
         server.buffer_pairs = buffer_pairs;
         server.free_stack = buf_free_stack;
         server.buf_pool_size = buf_pool_size;
@@ -224,8 +236,8 @@ pub const EpollServer = struct {
         allocator.destroy(self);
     }
 
-    /// Run the event loop until shutdown is signalled. On exit the primary
-    /// reactor invokes the handler's `on_shutdown` hook, if any.
+    /// Run the event loop until shutdown is signalled or `stop` is called. On exit a
+    /// reactor built with `create` invokes the handler's `on_shutdown` hook, if any.
     pub fn run(self: *Self) !void {
         var events: [MAX_EVENTS]sys.epoll_event = undefined;
         const shutdown_fd = signal.getShutdownPipeFd();
@@ -247,6 +259,7 @@ pub const EpollServer = struct {
         }
 
         log.info("Event loop exiting", .{});
+        if (!self.invokes_shutdown_hook) return;
         if (self.handler.on_shutdown) |on_shutdown| {
             on_shutdown(self.ctx);
         }

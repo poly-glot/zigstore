@@ -25,8 +25,8 @@ pub const RunHooks = struct {
 
 /// Generic server bootstrap: install signal handlers, spawn
 /// `max(config.thread_count / 2, 1)` epoll reactors over the opaque `ctx` and
-/// `handler`, run the primary reactor on the calling thread, and join the rest
-/// on shutdown. The `Store` type is threaded through for the caller's benefit;
+/// `handler`, run the primary reactor on the calling thread, join the rest
+/// on shutdown, and then invoke `handler.on_shutdown` once. The `Store` type is threaded through for the caller's benefit;
 /// the reactor itself drives only the runtime `handler`.
 pub fn run(
     comptime Store: type,
@@ -71,6 +71,7 @@ pub fn run(
 
     for (reactor_threads[0..spawned]) |t| t.join();
     spawned = 0;
+    if (handler.on_shutdown) |on_shutdown| on_shutdown(ctx);
 
     log.info("Shutdown complete.", .{});
 }
@@ -115,4 +116,35 @@ test "run stops and joins the reactor threads it started before it frees them on
     }));
     try std.testing.expect(StartupFailureProbe.threads_before_spawn > 0);
     try std.testing.expectEqual(StartupFailureProbe.threads_before_spawn, StartupFailureProbe.threads_before_free);
+}
+
+const ShutdownHookProbe = struct {
+    var calls: std.atomic.Value(u32) = .init(0);
+    var threads_before_spawn: usize = 0;
+    var threads_at_hook: usize = 0;
+
+    fn stopEveryReactor(_: *anyopaque, reactors: []*epoll.EpollServer) void {
+        threads_before_spawn = countThreads();
+        for (reactors) |r| r.stop();
+    }
+
+    fn onShutdown(_: *anyopaque) void {
+        _ = calls.fetchAdd(1, .acq_rel);
+        threads_at_hook = countThreads();
+    }
+};
+
+test "run invokes on_shutdown exactly once, after every reactor has stopped" {
+    var ctx: u8 = 0;
+    const handler = epoll.Handler{
+        .process_frames = StartupFailureProbe.processFrames,
+        .header_size = 8,
+        .on_shutdown = ShutdownHookProbe.onShutdown,
+    };
+    const config = ServerConfig{ .port = 0, .thread_count = 6 };
+
+    try run(void, &ctx, handler, config, .{ .on_reactors_up = ShutdownHookProbe.stopEveryReactor });
+
+    try std.testing.expectEqual(@as(u32, 1), ShutdownHookProbe.calls.load(.acquire));
+    try std.testing.expectEqual(ShutdownHookProbe.threads_before_spawn, ShutdownHookProbe.threads_at_hook);
 }
