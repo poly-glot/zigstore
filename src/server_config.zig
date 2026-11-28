@@ -35,11 +35,12 @@ pub const ServerConfig = struct {
         var config = defaults;
         config.port = envNumber(u16, env, prefix ++ "PORT", defaults.port);
         config.cache_size_mb = envNumber(u32, env, prefix ++ "CACHE_SIZE_MB", defaults.cache_size_mb);
-        config.thread_count = envNumber(u32, env, prefix ++ "THREAD_COUNT", defaults.thread_count);
-        if (config.thread_count == 0) {
-            const max_threads: u32 = 32;
-            config.thread_count = @intCast(@min(std.Thread.getCpuCount() catch 8, max_threads));
-        }
+        // Resolve the automatic count first so a fallback warning names the count actually used.
+        const max_threads: u32 = 32;
+        const thread_count_auto: u32 = @intCast(@min(std.Thread.getCpuCount() catch 8, max_threads));
+        const thread_count_default = if (defaults.thread_count == 0) thread_count_auto else defaults.thread_count;
+        config.thread_count = envNumber(u32, env, prefix ++ "THREAD_COUNT", thread_count_default);
+        if (config.thread_count == 0) config.thread_count = thread_count_auto;
         config.snapshot_interval_s = envNumber(u32, env, prefix ++ "SNAPSHOT_INTERVAL_S", defaults.snapshot_interval_s);
         config.wal_sync_interval_ms = envNumber(u32, env, prefix ++ "WAL_SYNC_INTERVAL_MS", defaults.wal_sync_interval_ms);
         config.wal_batch_size = envNumber(u32, env, prefix ++ "WAL_BATCH_SIZE", defaults.wal_batch_size);
@@ -296,4 +297,21 @@ test "fromEnv refuses signs and separators in numeric settings and falls back wi
     try std.testing.expectEqual(@as(u32, 256), config.cache_size_mb);
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, config.bind_address);
     try std.testing.expectEqual(@as(u32, 80800), config.wal_batch_size);
+}
+
+test "fromEnv resolves an unparseable thread count to the automatic count it warns about" {
+    // Goal: THREAD_COUNT='abc' must fall back to the host CPU count, capped at 32, and the
+    // warning must name that count rather than the 0 that means "automatic". Method: run
+    // fromEnv with a bad value and compare against the explicit 0 path. The test runner prints
+    // the warning to stderr, where the gate log shows "using <count>".
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("T_THREAD_COUNT", "0");
+    const automatic = ServerConfig.fromEnv("T_", &env);
+    try env.put("T_THREAD_COUNT", "abc");
+    const fallback = ServerConfig.fromEnv("T_", &env);
+
+    try std.testing.expect(automatic.thread_count > 0);
+    try std.testing.expect(automatic.thread_count <= 32);
+    try std.testing.expectEqual(automatic.thread_count, fallback.thread_count);
 }
