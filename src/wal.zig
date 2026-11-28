@@ -1306,6 +1306,55 @@ test "the flusher writes nothing once a flush has failed" {
     try std.testing.expectEqual(@as(u64, 0), try writer.file.length(std.testing.io));
 }
 
+fn writeOffsetLocked(writer: *WalWriter) u64 {
+    writer.lock.lockUncancelable(writer.io);
+    defer writer.lock.unlock(writer.io);
+    return writer.write_offset;
+}
+
+test "records queued behind a failed batch are never written or acknowledged" {
+    // Goal: records appended while a failing batch was in flight sit in `front` after the
+    // failure; no path (sync, the flusher loop, the flusher's final drain, markDurable) may
+    // write them after the hole or raise the watermark over them. Method: queue two records,
+    // mark the flush failed as the in-flight batch's failure would, then drive each path and
+    // check the write offset and the published watermark, for both I/O modes.
+    for ([_]bool{ true, false }) |direct| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir);
+
+        var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, direct);
+        defer writer.deinit();
+        const offset_start = writeOffsetLocked(&writer);
+
+        _ = try writer.append(test_op, "queued-1");
+        const queued = try writer.append(test_op, "queued-2");
+        writer.lock.lockUncancelable(writer.io);
+        writer.fsync_failed = true;
+        writer.lock.unlock(writer.io);
+
+        try std.testing.expectError(error.WalFlushFailed, writer.sync());
+        try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
+
+        try writer.startFlusher();
+        sleepMs(50);
+        try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
+
+        writer.lock.lockUncancelable(writer.io);
+        writer.markDurable(queued);
+        writer.lock.unlock(writer.io);
+        try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
+        try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(queued));
+
+        // The queued records are dropped by hand: `deinit`'s final flush would refuse them
+        // through the same guard `sync` just proved, and log that refusal as an error.
+        writer.lock.lockUncancelable(writer.io);
+        writer.front.clearRetainingCapacity();
+        writer.lock.unlock(writer.io);
+    }
+}
+
 test "a zeroed record header followed by more than a batch of valid records refuses recovery" {
     // Goal: a lost run of blocks that reads as zeros must not silently truncate acknowledged
     // records written after it, however many blocks it spans. Method: zero the first header,
