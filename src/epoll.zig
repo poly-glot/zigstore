@@ -232,24 +232,7 @@ pub const EpollServer = struct {
             const n = try sys.epollWait(self.epoll_fd, &events, timeout_ms);
 
             self.binary_write_count = 0;
-            var got_shutdown = false;
-
-            for (events[0..n]) |ev| {
-                const fd = ev.data.fd;
-
-                if (fd == self.listen_fd) {
-                    self.acceptConnection();
-                } else if (fd == shutdown_fd) {
-                    log.info("Shutdown signal received via pipe", .{});
-                    got_shutdown = true;
-                    break;
-                } else if (fd == self.doorbell_fd) {
-                    self.drainDoorbell();
-                } else {
-                    self.handleEvent(fd, ev.events);
-                }
-            }
-            if (got_shutdown) break;
+            if (self.dispatchEvents(events[0..n], shutdown_fd)) break;
 
             self.flushBinaryWrites();
 
@@ -262,6 +245,25 @@ pub const EpollServer = struct {
         if (self.handler.on_shutdown) |on_shutdown| {
             on_shutdown(self.ctx);
         }
+    }
+
+    fn dispatchEvents(self: *Self, events: []const sys.epoll_event, shutdown_fd: sys.fd_t) bool {
+        var listen_ready = false;
+        for (events) |ev| {
+            const fd = ev.data.fd;
+            if (fd == self.listen_fd) {
+                listen_ready = true;
+            } else if (fd == shutdown_fd) {
+                log.info("Shutdown signal received via pipe", .{});
+                return true;
+            } else if (fd == self.doorbell_fd) {
+                self.drainDoorbell();
+            } else {
+                self.handleEvent(fd, ev.events);
+            }
+        }
+        if (listen_ready) self.acceptConnection();
+        return false;
     }
 
     fn acceptConnection(self: *Self) void {
@@ -982,4 +984,60 @@ test "one readiness event on the listen socket accepts a bounded number of conne
         server.acceptConnection();
     }
     try std.testing.expectEqual(@as(u32, pending), server.buf_pool_size - server.free_count);
+}
+
+test "a stale event for an fd closed earlier in the batch never reaches a connection that reused the fd" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    var peers: [BUFFER_POOL_SIZE]sys.fd_t = undefined;
+    var peer_count: usize = 0;
+    defer for (peers[0..peer_count]) |fd| sys.close(fd);
+
+    const now = sys.timestamp();
+    var victim_fd: sys.fd_t = -1;
+    var victim_peer_index: usize = 0;
+    for (0..server.buf_pool_size) |i| {
+        const pair = try socketPair();
+        peers[peer_count] = pair[1];
+        peer_count += 1;
+        const conn = try injectConnection(server, pair[0], .reading_request);
+        conn.last_activity = now - 5;
+        if (i == 0) {
+            conn.last_activity = now - 20;
+            victim_fd = pair[0];
+            victim_peer_index = peer_count - 1;
+        }
+    }
+
+    const first_newcomer = try connectLoopback(port);
+    defer sys.close(first_newcomer);
+    const second_newcomer = try connectLoopback(port);
+    defer sys.close(second_newcomer);
+
+    var fillers: [65536]sys.fd_t = undefined;
+    var filler_count: usize = 0;
+    defer for (fillers[0..filler_count]) |fd| sys.close(fd);
+    for (0..fillers.len) |_| {
+        const fd = try sys.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (fd > victim_fd) {
+            sys.close(fd);
+            break;
+        }
+        fillers[filler_count] = fd;
+        filler_count += 1;
+    }
+
+    sys.close(peers[victim_peer_index]);
+    peers[victim_peer_index] = peers[peer_count - 1];
+    peer_count -= 1;
+
+    const batch = [_]sys.epoll_event{
+        .{ .events = sys.EPOLL.IN, .data = .{ .fd = server.listen_fd } },
+        .{ .events = sys.EPOLL.IN | sys.EPOLL.HUP, .data = .{ .fd = victim_fd } },
+    };
+    try std.testing.expect(!server.dispatchEvents(&batch, -1));
+
+    try std.testing.expectEqual(server.buf_pool_size, server.fd_to_slot.count());
 }
