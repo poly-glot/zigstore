@@ -135,6 +135,12 @@ byte-identical to 2.x.
 - **A WAL append is acknowledged after `fdatasync`.** `commit` returns once its entry is in
   `wal.bin` and the group-commit flusher has `fdatasync`ed it (and, with a `CommitGate`, once
   the quorum has acked).
+- **Validate before the append.** Once an entry is in the WAL a failed `apply_fn` is fatal and
+  every recovery replays it, so a check only the caller can make (keys over `MAX_KEY_LEN`,
+  values over `MAX_VALUE_LEN`) belongs in `CommitOptions.validate_fn`. `commitSeq` calls it
+  with `ctx` and a `*const Record` (erased to `*const anyopaque`) before serializing and
+  appending; its error is returned with nothing written. It must not mutate state, since the
+  commit can still fail after it passes.
 - **The page cache is no-steal.** Eviction only reclaims clean frames; a dirty page is never
   written to `store.dat` by eviction. The only writer of tree pages is `PageCache.checkpoint`.
 - **A checkpoint is atomic.** `store.checkpoint()` takes `mt_drain_mutex` then `apply_mutex`,

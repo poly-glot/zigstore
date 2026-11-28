@@ -70,7 +70,7 @@ pub const BTreeError = @import("btree/btree.zig").BTreeError;
 /// The longest key `BPlusTree.insert`, `MemTable.put`, `MemTable.putIfAbsent` and the routing key
 /// of `ShardSet.commit` accept; a longer one returns `error.KeyTooLarge`. The WAL record is opaque
 /// to the engine, so a consumer that applies after `commitSeq` appends must check its keys against
-/// this before committing (in `serialize_fn` at the latest).
+/// this before the append, in `CommitOptions.validate_fn`.
 pub const MAX_KEY_LEN = @import("btree/btree.zig").MAX_KEY_LEN;
 /// The longest value `BPlusTree.insert`, `MemTable.put` and `MemTable.putIfAbsent` accept; a
 /// longer one returns `error.ValueTooLarge`. Check it before committing, as for `MAX_KEY_LEN`.

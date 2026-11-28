@@ -29,6 +29,13 @@ pub const CommitOptions = struct {
     /// path. The record is durable exactly as in the synchronous path (append happened); only the
     /// WAIT moves off the calling thread.
     completion: ?*CommitCompletion = null,
+    /// When set, `commitSeq` calls it with the commit's `ctx` and a pointer to its `record` (a
+    /// `*const Record`, erased so the options stay one type for every record) before
+    /// `serialize_fn` and the WAL append. An error it returns is returned by `commitSeq` with
+    /// nothing appended, applied or sequenced. It is the place for a check only the caller can
+    /// make, such as keys against `MAX_KEY_LEN`, that `apply_fn` would otherwise fail on every
+    /// replay. It must not mutate state: the commit may still fail after it passes.
+    validate_fn: ?*const fn (ctx: *anyopaque, record: *const anyopaque) anyerror!void = null,
 };
 
 /// Filled by `commitSeq` when `CommitOptions.completion` is set: the assigned WAL sequence and
@@ -68,9 +75,11 @@ pub const CommitCompletion = struct {
 /// checkpointer ticks cannot exhaust the no-steal cache.
 ///
 /// The record is opaque, so the engine cannot check the rows `apply_fn` will write. Check keys
-/// and values against `MAX_KEY_LEN` and `MAX_VALUE_LEN` in `serialize_fn`, or before the call:
-/// `serialize_fn` runs before the append, so its error leaves the WAL untouched, while a row that
-/// `apply_fn` refuses after the append is replayed, and refused again, by every recovery.
+/// and values against `MAX_KEY_LEN` and `MAX_VALUE_LEN` in `options.validate_fn`: it runs after
+/// the read-only, flush-failed and dirty-pressure checks and before `serialize_fn` and the
+/// append, so its error leaves the WAL, the sequence and the in-memory state untouched, while a
+/// row that `apply_fn` refuses after the append is replayed, and refused again, by every recovery.
+/// `serialize_fn` also runs before the append, so an error from it is equally safe.
 pub fn commitSeq(
     comptime Record: type,
     store: anytype,
@@ -84,6 +93,7 @@ pub fn commitSeq(
     if (store.read_only.load(.acquire)) return error.ReadOnlyReplica;
     if (store.flushFailedPublished()) return error.WalFlushFailed;
     try store.relieveDirtyPressure();
+    if (options.validate_fn) |validate_fn| try validate_fn(ctx, &record);
 
     const encoded = try serialize_fn(store.allocator, record);
     defer store.allocator.free(encoded);
@@ -189,6 +199,12 @@ fn applyTestRecord(ctx: *anyopaque, rec: TestRecord) anyerror!void {
     const store: *TestStore = @ptrCast(@alignCast(ctx));
     applied_log.record(store.last_applied_seq + 1);
     _ = rec;
+}
+
+fn rejectZeroValue(ctx: *anyopaque, erased: *const anyopaque) anyerror!void {
+    _ = ctx;
+    const rec: *const TestRecord = @ptrCast(@alignCast(erased));
+    if (rec.value == 0) return error.ZeroValue;
 }
 
 const Committer = struct {
@@ -352,4 +368,66 @@ test "once a WAL flush has failed the store refuses further commits" {
         w.fsync_failed = false;
         w.flush_failed_pub.store(false, .release);
     }
+}
+
+test "a failing validate_fn returns its error with nothing appended, applied or sequenced" {
+    // Goal: the validator runs before the WAL append, so a refused record leaves no trace.
+    // Method: commit one record, let the validator refuse a second, check that the WAL sequence
+    // and last_applied_seq did not move, then check the next commit takes the refused one's seq.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+
+    const store = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+    defer store.deinit();
+
+    const validated: CommitOptions = .{ .validate_fn = rejectZeroValue };
+    const s1 = try commitSeq(TestRecord, store, 1, .{ .id = 1, .value = 1 }, store, serializeTestRecord, applyTestRecord, validated);
+    try std.testing.expectEqual(@as(u64, 1), s1);
+
+    try std.testing.expectError(error.ZeroValue, commitSeq(TestRecord, store, 1, .{ .id = 2, .value = 0 }, store, serializeTestRecord, applyTestRecord, validated));
+    try std.testing.expectEqual(@as(u64, 1), store.wal_writer.?.getSequence());
+    try std.testing.expectEqual(@as(u64, 1), store.last_applied_seq);
+
+    const s2 = try commitSeq(TestRecord, store, 1, .{ .id = 3, .value = 1 }, store, serializeTestRecord, applyTestRecord, validated);
+    try std.testing.expectEqual(@as(u64, 2), s2);
+    try std.testing.expectEqual(s2, store.last_applied_seq);
+}
+
+test "a passing validate_fn commits normally" {
+    // Goal: a validator that accepts the record does not change the commit.
+    // Method: commit through an accepting validator and check the seq, the WAL and the apply.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+
+    const store = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+    defer store.deinit();
+
+    const seq = try commitSeq(TestRecord, store, 1, .{ .id = 1, .value = 7 }, store, serializeTestRecord, applyTestRecord, .{ .validate_fn = rejectZeroValue });
+    try std.testing.expectEqual(@as(u64, 1), seq);
+    try std.testing.expectEqual(seq, store.wal_writer.?.getSequence());
+    try std.testing.expectEqual(seq, store.last_applied_seq);
+}
+
+test "a null validate_fn commits exactly as before" {
+    // Goal: the default options run no validation. Method: commit, with no validator, a record
+    // that `rejectZeroValue` would refuse, and check it is appended and applied.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+
+    const store = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+    defer store.deinit();
+
+    const seq = try commitSeq(TestRecord, store, 1, .{ .id = 1, .value = 0 }, store, serializeTestRecord, applyTestRecord, .{ .validate_fn = null });
+    try std.testing.expectEqual(@as(u64, 1), seq);
+    try std.testing.expectEqual(seq, store.wal_writer.?.getSequence());
+    try std.testing.expectEqual(seq, store.last_applied_seq);
 }
