@@ -5,7 +5,14 @@
 //! replay reader) goes through `std.Io` instead.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
+
+comptime {
+    if (builtin.os.tag != .linux) {
+        @compileError("zigstore is Linux only: its WAL, reactor and replication use raw Linux syscalls (O_DIRECT, epoll)");
+    }
+}
 
 pub const fd_t = linux.fd_t;
 pub const OpenFlags = linux.O;

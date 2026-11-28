@@ -2,6 +2,9 @@
 
 A fast, embeddable and networked ordered byte-key/byte-value record store for Zig.
 
+**Linux only.** The WAL, the reactor and replication use raw Linux syscalls (`O_DIRECT`, epoll);
+building for another OS stops with a compile error.
+
 `zigstore` is the generic database/server engine extracted from
 [`dmozdb`](https://github.com/poly-glot/zig-directory): WAL-durable paged storage, a B+Tree
 over opaque `[]const u8` keys, an epoll reactor, a binary-protocol framing/TLV codec, and
