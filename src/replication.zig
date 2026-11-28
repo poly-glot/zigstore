@@ -732,10 +732,16 @@ const Follower = struct {
             if (frame[0] != MSG_ACK) break;
 
             const durable = std.mem.readInt(u64, frame[1..9], .little);
-            const durable_advanced = durable != self.durable_ack.load(.acquire);
+            const applied = std.mem.readInt(u64, frame[9..17], .little);
+            const previous = self.durable_ack.load(.acquire);
+            const leader_durable = self.hub.host.wal.durableBoundary().sequence;
+            if (durable < previous or durable > leader_durable or applied > leader_durable) {
+                log.warn("replication: dropping follower that acked {d}/{d} outside [{d}, {d}]", .{ durable, applied, previous, leader_durable });
+                break;
+            }
             self.durable_ack.store(durable, .release);
-            self.applied_ack.store(std.mem.readInt(u64, frame[9..17], .little), .release);
-            if (durable_advanced) self.hub.recompute();
+            self.applied_ack.store(applied, .release);
+            if (durable != previous) self.hub.recompute();
         }
 
         self.closing.store(true, .release);
@@ -2002,4 +2008,41 @@ test "a hub with a shared secret serves only followers that present it" {
     defer allocator.free(backup_dir);
     try std.testing.expectError(error.BackupRefused, fetchBaseBackup(std.testing.io, allocator, localReceiverConfig(hub), backup_dir));
     try std.testing.expectEqual(@as(u64, 1), (try fetchBaseBackup(std.testing.io, allocator, with_secret, backup_dir)).wal_sequence);
+}
+
+test "an ack beyond the leader's durable LSN drops the follower and never reaches the quorum gate" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    try commitTestRecord(leader, 1, 1);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{
+        .sync_standbys = 1,
+        .commit_gate = leader.syncGate(),
+    });
+    defer hub.stop();
+
+    const conn = try connectLocal(hub.port());
+    defer conn.close(std.testing.io);
+    const fd = conn.socket.handle;
+    const resp = try rawHandshake(fd, "forger");
+    try std.testing.expectEqual(@intFromEnum(HandshakeStatus.accepted), resp.status);
+
+    var forged: [17]u8 = undefined;
+    forged[0] = MSG_ACK;
+    std.mem.writeInt(u64, forged[1..9], std.math.maxInt(u64), .little);
+    std.mem.writeInt(u64, forged[9..17], std.math.maxInt(u64), .little);
+    try writeFull(fd, &forged);
+
+    var follower_stats: [4]FollowerStatus = undefined;
+    var polls: usize = 0;
+    while (hub.status(&follower_stats).follower_count != 0) : (polls += 1) {
+        if (polls >= 200) break;
+        sleepNs(POLL_INTERVAL_NS);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), hub.status(&follower_stats).follower_count);
+    try std.testing.expect(leader.syncGate().current() <= leader.wal_writer.?.durableBoundary().sequence);
 }
