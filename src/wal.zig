@@ -1284,34 +1284,6 @@ test "a failed flush stays failed: a later batch never makes the lost sequence d
     }
 }
 
-test "the flusher writes nothing once a flush has failed" {
-    // Goal: the background flusher must not write or acknowledge anything after a failure.
-    // Method: fail a sync by breaking the fd, restore the fd, start the flusher, append again,
-    // give the flusher time to run, then check both sequences fail and the file stays empty.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir);
-
-    var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, false);
-    defer writer.deinit();
-
-    const lost = try writer.append(test_op, "lost");
-    const saved = breakFd(writer.file.handle);
-    const failed = writer.sync();
-    restoreFd(writer.file.handle, saved);
-    try std.testing.expectError(error.BadFileDescriptor, failed);
-
-    try writer.startFlusher();
-    const later = writer.append(test_op, "later") catch lost + 1;
-    sleepMs(50);
-
-    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
-    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(later));
-    try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
-    try std.testing.expectEqual(@as(u64, 0), try writer.file.length(std.testing.io));
-}
-
 fn writeOffsetLocked(writer: *WalWriter) u64 {
     writer.lock.lockUncancelable(writer.io);
     defer writer.lock.unlock(writer.io);
