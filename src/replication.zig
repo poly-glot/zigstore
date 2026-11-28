@@ -24,6 +24,7 @@ const wal = @import("wal.zig");
 const wal_follow = @import("wal_follow.zig");
 const wal_replay = @import("wal_replay.zig");
 const snapshot = @import("snapshot.zig");
+const page = @import("page.zig");
 
 const log = std.log.scoped(.replication);
 
@@ -90,6 +91,17 @@ const MSG_HEARTBEAT: u8 = 'H';
 const MSG_ACK: u8 = 'A';
 
 const MAX_STREAM_DATA_LEN: u32 = 16 * 1024 * 1024;
+
+/// The longest `store.dat` a base backup may announce: the largest store the engine can address,
+/// one `PAGE_SIZE` page for every page id below `page.INVALID_PAGE`, about 64 TiB. The length
+/// arrives off the network and is reserved with `fallocate` before streaming, so a longer one is
+/// a corrupt or hostile stream and is refused before any disk is claimed.
+const MAX_BASE_BACKUP_LEN: u64 = @as(u64, page.INVALID_PAGE) * page.PAGE_SIZE;
+
+comptime {
+    // `fallocate` takes the reservation as a signed offset.
+    std.debug.assert(MAX_BASE_BACKUP_LEN <= std.math.maxInt(i64));
+}
 
 const MAX_FOLLOWER_SLOTS = 64;
 
@@ -1060,7 +1072,8 @@ pub const BaseBackupInfo = struct {
 /// remove any stale `wal.bin`, rename `store.dat` and then `snapshot.meta` into place and
 /// sync `data_dir`; a failed transfer leaves the replica's existing files untouched. The
 /// replica needs free space for its old store and the new one together; the announced length
-/// is reserved before streaming and a short disk returns `error.NoSpaceLeft`. Returns
+/// is reserved before streaming and a short disk returns `error.NoSpaceLeft`. A length beyond
+/// the largest store the engine can address (about 64 TiB) returns `error.BadFrame`. Returns
 /// the backup's WAL sequence. Call it with no
 /// store open on `data_dir`; opening the store afterwards resumes the WAL sequence from the
 /// snapshot metadata, so a `Receiver.start` continues streaming exactly past the base.
@@ -1101,8 +1114,11 @@ pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig
     var dir = try Io.Dir.cwd().createDirPathOpen(io, data_dir, .{ .open_options = .{ .iterate = true } });
     defer dir.close(io);
 
+    const store_len = try readLen(fd);
+    if (store_len > MAX_BASE_BACKUP_LEN) return error.BadFrame;
+
     errdefer dir.deleteFile(io, "store.dat.part") catch {};
-    try receiveFile(io, fd, dir, "store.dat.part", try readLen(fd));
+    try receiveFile(io, fd, dir, "store.dat.part", store_len);
 
     errdefer dir.deleteFile(io, "snapshot.meta.part") catch {};
     {
@@ -1190,6 +1206,7 @@ fn sendFile(io: Io, fd: sys.fd_t, path: []const u8) !void {
 }
 
 fn receiveFile(io: Io, fd: sys.fd_t, dir: Io.Dir, name: []const u8, len: u64) !void {
+    std.debug.assert(len <= MAX_BASE_BACKUP_LEN);
     const file = try dir.createFile(io, name, .{ .truncate = true });
     defer file.close(io);
 
@@ -2166,4 +2183,39 @@ test "a base backup larger than the replica's free space is refused before it st
 
     try std.testing.expectError(error.NoSpaceLeft, result);
     try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
+}
+
+test "a base backup announcing more than the largest store is refused before any disk is claimed" {
+    // Goal: the announced store length is network input. Past MAX_BASE_BACKUP_LEN, and above all
+    // at 2^63 or more where the signed fallocate offset cannot hold it, the fetch must fail with
+    // BadFrame rather than panic, and create no .part file. Method: a fake leader sends a valid
+    // snapshot.meta and then announces each such length.
+    const allocator = std.testing.allocator;
+    const lengths = [_]u64{ MAX_BASE_BACKUP_LEN + 1, 1 << 63, std.math.maxInt(u64) };
+    for (lengths) |store_len| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmpDirPath(allocator, &tmp);
+        defer allocator.free(dir);
+
+        const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+        defer server.deinit(std.testing.io);
+        var leader = TruncatingLeader{ .listen_fd = server.socket.handle, .meta = undefined, .store_len = store_len };
+        const header = snapshot.SnapshotHeader{ .wal_sequence = 7, .timestamp = 0, .page_count = 1 };
+        @memcpy(&leader.meta, std.mem.asBytes(&header));
+        const thread = try std.Thread.spawn(.{}, TruncatingLeader.serveHalfABackup, .{&leader});
+
+        const cfg = ReceiverConfig{
+            .leader_address = .{ 127, 0, 0, 1 },
+            .leader_port = server.socket.address.getPort(),
+            .replica_name = "r",
+            .ack_timeout_ms = 1500,
+        };
+        const result = fetchBaseBackup(std.testing.io, allocator, cfg, dir);
+        thread.join();
+
+        try std.testing.expectError(error.BadFrame, result);
+        try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
+    }
 }
