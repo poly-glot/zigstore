@@ -165,7 +165,7 @@ fn HeaderType(comptime s: Schema) type {
             structField("magic", u32),
             structField("format_version", u32),
             structField("page_size", u32),
-            structField("_pad", u32),
+            structField("pages_ahead_of_seq", u32),
             structField("free_list_head", u64),
             structField("page_count", u64),
             structField("seq", u64),
@@ -267,7 +267,11 @@ pub const Worker = struct {
 /// Durability model: a WAL append is acknowledged after `fdatasync`; tree pages are written
 /// only by `checkpoint`/`flushPages` through `PageCache.checkpoint` (journal, then in place),
 /// never by eviction; `header.seq` records the WAL sequence up to which every entry is fully
-/// contained in the on-disk tree, and `checkpoint` truncates the WAL to that point.
+/// contained in the on-disk tree, and `checkpoint` truncates the WAL to that point. The
+/// pressure valve (`flushPages`) also writes pages, without moving `header.seq`, so those pages
+/// may already hold the effects of entries above it; the header's `pages_ahead_of_seq` is then
+/// nonzero until the next full checkpoint. No page is written before the WAL records whose
+/// effects it carries are durable.
 ///
 /// Lock order, everywhere in the engine: `mt_drain_mutex` → `apply_mutex`. A consumer's
 /// `apply_fn`/`apply_entry` runs under `apply_mutex` and must therefore never call
@@ -646,6 +650,10 @@ pub fn Engine(comptime s: Schema) type {
         }
 
         fn persistLocked(self: *Store, durable_seq: u64) !void {
+            // Write-ahead: a page must not reach disk carrying the effect of a WAL record that
+            // is not durable yet, or a crash leaves an effect that no record explains.
+            if (self.wal_writer) |*w| try w.awaitDurable(self.last_applied_seq);
+
             const previous_seq = self.header.seq;
             errdefer self.header.seq = previous_seq;
             const header_bytes = self.serializeHeaderLocked(durable_seq);
@@ -667,6 +675,9 @@ pub fn Engine(comptime s: Schema) type {
             self.header.page_count = self.cache.page_count;
             self.cache.alloc_lock.unlock(self.io);
             self.header.seq = durable_seq;
+            // Pages written now hold every applied entry; when that is more than `durable_seq`
+            // covers, replay will re-apply entries whose effects are already on disk.
+            self.header.pages_ahead_of_seq = @intFromBool(self.last_applied_seq > durable_seq);
 
             return file_header.serialize(self.header);
         }
@@ -729,6 +740,13 @@ pub fn Engine(comptime s: Schema) type {
         /// the WAL; then `on_replayed(ctx)` runs; and if the store opened empty, `bootstrap(ctx)`
         /// runs. A failed checkpoint fails recovery. The engine imports no application module —
         /// decoding and applying an entry lives entirely inside `apply_entry`.
+        ///
+        /// `apply_entry` must be idempotent over pages a pressure flush already wrote: when
+        /// `header.pages_ahead_of_seq` is nonzero at open, some replayed entries are already in
+        /// the pages. Tree inserts and deletes are idempotent; a counter delta is not, so an
+        /// application that keeps one must read the flag before `recover` and recount after it.
+        /// Replay refuses a WAL whose first entry above `header.seq` does not follow it
+        /// (`error.WalGap`): such a WAL belongs to a different `store.dat`.
         pub fn recover(self: *Store, ctx: *anyopaque, hooks: struct {
             apply_entry: *const fn (ctx: *anyopaque, entry: ReplayEntry) anyerror!void,
             on_replayed: *const fn (ctx: *anyopaque) anyerror!void,
@@ -1353,7 +1371,7 @@ test "header layout is byte-stable" {
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(Header, "magic"));
     try std.testing.expectEqual(@as(usize, 4), @offsetOf(Header, "format_version"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Header, "page_size"));
-    try std.testing.expectEqual(@as(usize, 12), @offsetOf(Header, "_pad"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(Header, "pages_ahead_of_seq"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(Header, "free_list_head"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(Header, "page_count"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(Header, "seq"));
@@ -1702,4 +1720,65 @@ test "recover refuses an older store.dat beside a newer WAL instead of replaying
     const replayed = wal_replay.replayWal(std.testing.io, store.config.data_dir, store.header.seq, &applier);
     try std.testing.expectError(error.WalGap, replayed);
     try std.testing.expectEqual(@as(usize, 0), applier.count);
+}
+
+test "a pressure flush marks the header so replay over its pages can be detected" {
+    // Goal: after a pressure flush and a crash, the store must say that pages already hold
+    // entries above header.seq, so an application with non-idempotent replay can recount.
+    // Method: commit three entries, pull the valve, crash, reopen and read the flag; recover,
+    // close cleanly, reopen and check the full checkpoint cleared it.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const store = try openTestStore(allocator, &tmp);
+        _ = try commitKey(store, 1);
+        _ = try commitKey(store, 2);
+        _ = try commitKey(store, 3);
+        try store.flushPages();
+        crashClose(store);
+    }
+    {
+        const store = try openTestStore(allocator, &tmp);
+        defer closeTestStore(store);
+        try std.testing.expectEqual(@as(u64, 0), store.header.seq);
+        try std.testing.expectEqual(@as(u32, 1), store.header.pages_ahead_of_seq);
+        try store.recover(store, .{ .apply_entry = replayTestRecord, .on_replayed = noopHook, .bootstrap = noopHook });
+    }
+    {
+        const store = try openTestStore(allocator, &tmp);
+        defer closeTestStore(store);
+        try std.testing.expectEqual(@as(u64, 3), store.header.seq);
+        try std.testing.expectEqual(@as(u32, 0), store.header.pages_ahead_of_seq);
+    }
+}
+
+test "a pressure flush waits for the WAL and writes no page whose record is not durable" {
+    // Goal: pages carrying an entry's effect may reach disk only after the entry's WAL record.
+    // Method: stop the flusher, commit without waiting so the record stays in memory, mark the
+    // WAL failed as a failing flush of that record would, then pull the valve: it must refuse
+    // instead of writing the applied page.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const store = try openTestStore(allocator, &tmp);
+    defer crashClose(store);
+    const w = &store.wal_writer.?;
+    w.shutdown.store(true, .release);
+    w.flush_cond.signal(std.testing.io);
+    w.flusher_thread.?.join();
+    w.flusher_thread = null;
+
+    try commitKeyUnawaited(store, 1, "not durable");
+    {
+        w.lock.lockUncancelable(std.testing.io);
+        defer w.lock.unlock(std.testing.io);
+        try std.testing.expect(w.last_durable_seq < store.last_applied_seq);
+        w.fsync_failed = true;
+        w.flush_failed_pub.store(true, .release);
+    }
+    try std.testing.expectError(error.WalFlushFailed, store.flushPages());
+    w.front.clearRetainingCapacity();
 }
