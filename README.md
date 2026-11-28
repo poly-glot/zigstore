@@ -89,7 +89,7 @@ exe_mod.addImport("zigstore", zigstore);
 Consume a release tag. Never hand-edit the hash:
 
 ```bash
-zig fetch --save "https://github.com/poly-glot/zigstore/archive/refs/tags/v3.0.1.tar.gz"
+zig fetch --save "https://github.com/poly-glot/zigstore/archive/refs/tags/v4.0.0.tar.gz"
 ```
 
 ## API at a glance
