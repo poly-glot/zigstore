@@ -1,5 +1,7 @@
 # zigstore
 
+Linux only (epoll, O_DIRECT).
+
 A fast, embeddable and networked ordered byte-key/byte-value record store for Zig.
 
 **Linux only.** The WAL, the reactor and replication use raw Linux syscalls (`O_DIRECT`, epoll);
@@ -44,8 +46,8 @@ From that one declaration the engine generates, at comptime:
 
 ## Status
 
-A complete embeddable **and** networked record store, validated on **Zig 0.16.0** (215 tests
-plus a `-Dcpu=baseline` build). Every layer is implemented:
+A complete embeddable **and** networked record store, validated on **Zig 0.16.0**
+(`zig build test` plus a `-Dcpu=baseline` build). Every layer is implemented:
 
 | Surface | State |
 |---|---|
@@ -87,7 +89,7 @@ exe_mod.addImport("zigstore", zigstore);
 Consume by tag once published. Never hand-edit the hash:
 
 ```bash
-zig fetch --save "https://github.com/poly-glot/zigstore/archive/refs/tags/v1.1.0.tar.gz"
+zig fetch --save "https://github.com/poly-glot/zigstore/archive/refs/tags/v3.0.1.tar.gz"
 ```
 
 ## API at a glance
@@ -113,7 +115,7 @@ try store.drainMemtables();                       // flush the write memtables i
 _ = try store.checkpoint();                       // drain + write pages/header atomically + truncate WAL
 ```
 
-The dynamic seams stay runtime callbacks the consumer supplies: `store.recover(ctx, .{ .apply_entry, .on_replayed, .bootstrap })`, `store.spawnWorker(ctx, .{ .interval_ns, .tick })`, `zigstore.commit(Record, store, op_code, record, ctx, serialize_fn, apply_fn)`, snapshot over a `SnapshotHost`, health/readiness facts via `store.healthStatus()`, replication over `store.primaryHost()` / `store.replicaHost(ctx, apply_entry)` (`zigstore.replication.Hub.start` on the leader, `Receiver.start` on a standby — see [`docs/design/replication-streaming-standby.md`](docs/design/replication-streaming-standby.md)), `zigstore.protocol.processFrames(ctx, conn, dispatch_fn, op_latency, response_reserve)`, and `zigstore.run(Store, ctx, handler, config)`.
+The dynamic seams stay runtime callbacks the consumer supplies: `store.recover(ctx, .{ .apply_entry, .on_replayed, .bootstrap })`, `store.spawnWorker(ctx, .{ .interval_ns, .tick })`, `zigstore.commit(Record, store, op_code, record, ctx, serialize_fn, apply_fn)`, snapshot over a `SnapshotHost`, health/readiness facts via `store.healthStatus()`, replication over `store.primaryHost()` / `store.replicaHost(ctx, apply_entry)` (`zigstore.replication.Hub.start` on the leader, `Receiver.start` on a standby — see [`docs/design/replication-streaming-standby.md`](docs/design/replication-streaming-standby.md)), `zigstore.protocol.processFrames(ctx, conn, dispatch_fn, op_latency, response_reserve)`, and `zigstore.run(Store, ctx, handler, config, hooks)`.
 
 See [`examples/basic.zig`](examples/basic.zig) for a full directory-shaped store driven end to end.
 
@@ -182,8 +184,8 @@ and read under; counters are per-shard; a commit is atomic only within its shard
 range scans merge the shards. When the write path is **apply/lock-bound**, throughput scales with
 the shard count (≈5× at 8 shards, 8 fixed writer threads, on a 10-core box). When it is
 **`fdatasync`-bound on a single device**, the existing single-WAL group commit already amortizes
-the device and sharding does not help — the win needs apply-bound work or independent devices/nodes
-(the Tier-3b production shape in [`scale.md`](scale.md)). Measure your own workload:
+the device and sharding does not help — the win needs apply-bound work or independent
+devices/nodes. Measure your own workload:
 
 ```bash
 zig build bench -- --indexes 4 --threads 8        # sweeps shards 1,2,4,8; see bench/write_bench.zig
@@ -197,7 +199,7 @@ The repo ships a devcontainer that pins Zig 0.16.0 and ZLS:
 ```bash
 zig build test            # engine + example tests
 zig build run-example     # build and run examples/basic.zig
-zig build -Dcpu=baseline  # the Ampere/OKE baseline build
+zig build -Dcpu=baseline  # the baseline build
 zig fmt --check src/ examples/ build.zig
 ```
 

@@ -1,3 +1,8 @@
+> **Historical design note.** This predates the extraction of `zigstore` from `dmozdb`. It names
+> files and symbols that no longer exist (for example `database.zig`, `wal/wal.zig`,
+> `StorageEngine`, `flushHeader`). For the current layout, read `src/` and the
+> [README](../../README.md).
+
 # Design: extract `zigstore` — a reusable embeddable + networked record store
 
 ## Decisions at a glance
@@ -223,7 +228,7 @@ invariants encoded as named tests. `dmozdb`'s own rules are untouched.
 - **App** (`dmozdb/build.zig.zon`): a `zigstore` dependency. `build.zig` does
   `b.dependency("zigstore", …).module("zigstore")` and `exe_mod.addImport("zigstore", …)`.
   `gen_client_ts` and `dmoz_import` become app executables that `addImport("zigstore")`.
-  `-Dcpu=baseline` threads through both `addModule` calls for Ampere/OKE.
+  `-Dcpu=baseline` threads through both `addModule` calls.
 - **Dev during the big-bang**: `zigstore` is a sibling checkout pinned via
   `.path = "../zigstore"` in `build.zig.zon` while migrating — atomic local edits, no tag
   churn. The flip to `url` + `hash` is the last step before the PR lands.
@@ -232,7 +237,7 @@ invariants encoded as named tests. `dmozdb`'s own rules are untouched.
 
 - Separate `github.com/poly-glot/zigstore`, semver, first cut **`v1.0.0`**.
 - **Engine CI**: `zig build test` on pinned **Zig 0.15.2 in a Linux container** (the WAL path
-  needs `O_DIRECT`/`fallocate`, so the gate cannot run on the Mac host — the same constraint
+  needs `O_DIRECT`/`fallocate`, so the gate cannot run on macOS — the same constraint
   that already applies to `dmozdb`'s verify gate) plus a `-Dcpu=baseline` build.
 - **Consume by tag**: `zig fetch --save=zigstore …/archive/refs/tags/vX.Y.Z.tar.gz` rewrites
   url + hash in one shot. Never hand-edit the hash. **Never move a published tag** — the hash
