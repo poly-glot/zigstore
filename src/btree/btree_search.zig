@@ -277,3 +277,30 @@ test "a descent through an internal page that points back at itself returns Corr
     std.mem.writeInt(u64, &key, 5000, .big);
     try std.testing.expectError(error.Corrupted, tree.insert(&key, "v"));
 }
+
+test "insert refuses an internal page whose separator slot is malformed" {
+    // Goal: the internal-page checks in findLeafWithPath must stop a write descending through a
+    // page already in the cache with a broken slot. Method: give the root's first separator a
+    // zero key length and insert through it.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: page_cache.PageCache = undefined;
+    var fl: freelist.FreeList = undefined;
+    var tree: BPlusTree = undefined;
+    const file = try buildTestTree(&tmp, &cache, &fl, &tree);
+    defer file.close(std.testing.io);
+    defer cache.deinit();
+
+    const root = tree.root_page;
+    {
+        const pg = try cache.getPageMut(root);
+        defer cache.unpinPage(root);
+        try std.testing.expect(btree.isInternal(pg));
+        page.getSlotsMut(pg)[0].key_len = 0;
+    }
+    tree.cached_rightmost_leaf = INVALID_PAGE;
+    var key: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key, 7, .big);
+    try std.testing.expectError(error.Corrupted, tree.insert(&key, "v"));
+    try std.testing.expectError(error.Corrupted, tree.delete(&key));
+}

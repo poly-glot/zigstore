@@ -87,6 +87,11 @@ pub fn freeSubtree(self: *BPlusTree, allocator: std.mem.Allocator, page_id: Page
     try self.free_list.freePage(page_id);
 }
 
+/// Open an iterator over `[start_key, end_key)`. The iterator holds the tree's shared lock until
+/// `deinit`, so writers to this tree wait for it. Do not touch the same tree from the iterating
+/// thread while it is open: `insert` or `delete` deadlocks at once, and even `search`,
+/// `rangeScan` or `entryCount` deadlocks as soon as a writer is queued, because the lock is
+/// writer-preferring and the second shared acquire waits behind that writer.
 pub fn rangeScan(self: *BPlusTree, start_key: []const u8, end_key: ?[]const u8) !RangeScanIterator {
     self.lock.lockSharedUncancelable(self.io);
     errdefer self.lock.unlockShared(self.io);
@@ -243,4 +248,43 @@ test "a range scan over a leaf sibling cycle ends with Corrupted" {
         } else |err| break err;
     } else error.ScanNeverEnded;
     try std.testing.expect(result == error.Corrupted);
+}
+
+const BlockedWriter = struct {
+    tree: *BPlusTree,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *BlockedWriter) void {
+        self.tree.insert("m", "w") catch {};
+        self.done.store(true, .release);
+    }
+};
+
+test "an open range scan keeps writers to its tree out until deinit" {
+    // Goal: the scan's shared lock must exclude writers, so a scan never reads a page a split is
+    // rewriting. Method: open a scan, start an insert on another thread, check it has not
+    // finished after a pause, then release the scan and check it finishes.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try createTestFile(&tmp, "tree.db");
+    defer file.close(std.testing.io);
+    try file.setLength(std.testing.io, page.PAGE_SIZE);
+    var cache = try page_cache.PageCache.init(std.testing.io, std.testing.allocator, file, 1024);
+    defer cache.deinit();
+    var fl = freelist.FreeList.init(std.testing.io, &cache, INVALID_PAGE);
+    var tree = BPlusTree.init(std.testing.io, &cache, &fl, INVALID_PAGE);
+    try tree.insert("a", "1");
+    try tree.insert("z", "2");
+
+    var writer = BlockedWriter{ .tree = &tree };
+    var iterator = try tree.rangeScan("", null);
+    _ = try iterator.next();
+    const thread = try std.Thread.spawn(.{}, BlockedWriter.run, .{&writer});
+    std.testing.io.sleep(.fromMilliseconds(200), .awake) catch {};
+    const finished_during_scan = writer.done.load(.acquire);
+    iterator.deinit();
+    thread.join();
+
+    try std.testing.expect(!finished_during_scan);
+    try std.testing.expect(writer.done.load(.acquire));
 }
