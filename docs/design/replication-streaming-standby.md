@@ -9,7 +9,11 @@ manual promotion. Tier 2b of the scaling roadmap; it also builds Tier 1's substr
 
 Replication is **experimental**: the port is unencrypted and the leader is not
 authenticated to the follower, quorum acks are taken on the follower's word, and the hub
-binds loopback by default. Keep the port on a trusted network.
+binds loopback by default. Keep the port on a trusted network. Open, each needing a
+protocol version: transport security (TLS or a challenge-response over a nonce instead of
+a secret sent in the clear), leader authentication, acks bound to one authenticated
+follower per name, and a timeline id or start-entry checksum so the handshake catches a
+follower whose WAL diverged below the leader's position.
 
 The engine ships **mechanism**: the `Hub` (leader), the `Receiver` (follower), the
 `CommitGate` (quorum), the WAL retain floor, and `read_only` + `promote()`/`demote()` +
@@ -147,8 +151,13 @@ Handshake (little-endian, exact sizes locked by comptime asserts):
 - request, 48 B: `magic u32 = 0x5A524550` (stream) or `0x5A42414B` (base backup;
   `start_lsn` ignored), `version u32 = 1`, `start_lsn u64` ("I hold everything ≤ this"),
   `replica_name [32]u8` zero-padded.
+- authenticated request (version 2): the same 48 B with `version u32 = 2`, followed by the
+  32 B shared secret. A hub configured with `shared_secret` accepts only version 2 with a
+  matching secret (compared in constant time); a hub without one accepts only version 1.
+  A hub refuses to start on a non-loopback address without a secret. The secret travels in
+  the clear: it keeps strangers off the port, not an on-path attacker.
 - response, 16 B: `magic u32`, `status u8` (`accepted` / `lsn_too_old` / `diverged` /
-  `rejected`), 3 pad bytes, `durable_lsn u64`.
+  `rejected`), 3 pad bytes, `durable_lsn u64` (0 when the handshake failed authentication).
 
 Stream:
 

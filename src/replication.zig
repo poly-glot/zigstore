@@ -43,6 +43,16 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Fixed byte length of a follower's name in the handshake (zero-padded).
 pub const REPLICA_NAME_LEN = 32;
 
+/// Byte length of the shared secret a hub and its followers present in the handshake.
+pub const SHARED_SECRET_LEN = 32;
+
+/// Handshake version a follower sends when it holds a shared secret: the 48-byte
+/// `HandshakeRequest` is followed by the `SHARED_SECRET_LEN` secret bytes. A hub with a
+/// secret accepts only this version; a hub without one accepts only `PROTOCOL_VERSION`.
+/// The secret travels in the clear, so it keeps strangers off the port but does not stop
+/// an on-path attacker; put the port behind a TLS tunnel or a private network for that.
+pub const AUTHENTICATED_PROTOCOL_VERSION: u32 = 2;
+
 /// Follower → leader handshake: `start_lsn` is the highest sequence the follower already
 /// holds durably; the leader streams from `start_lsn + 1`.
 pub const HandshakeRequest = extern struct {
@@ -233,8 +243,9 @@ pub const ReplicaHost = struct {
     apply_entry: *const fn (ctx: *anyopaque, entry: wal_replay.ReplayEntry) anyerror!void,
 };
 
-/// Leader listener configuration. The hub binds loopback by default; `port = 0` binds an
-/// ephemeral port (read it back via `Hub.port()`). `sync_standbys = 0` keeps replication asynchronous; `n > 0` advances
+/// Leader listener configuration. The hub binds loopback by default; binding any other
+/// address requires `shared_secret`, which every follower must present in its handshake.
+/// `port = 0` binds an ephemeral port (read it back via `Hub.port()`). `sync_standbys = 0` keeps replication asynchronous; `n > 0` advances
 /// `commit_gate` to the n-th highest follower durable ack. The gate pointer must outlive
 /// the hub — pass `Store.syncGate()` (store-owned) and wire the same pointer into
 /// `Store.setCommitGate` to make commits wait on it.
@@ -246,6 +257,7 @@ pub const HubConfig = struct {
     max_followers: u8 = 8,
     heartbeat_interval_ms: u64 = 1000,
     ack_timeout_ms: u64 = 10_000,
+    shared_secret: ?[SHARED_SECRET_LEN]u8 = null,
 };
 
 /// One connected follower's acks, as reported by `Hub.status`.
@@ -283,9 +295,11 @@ pub const Hub = struct {
     pending_handshakes: std.atomic.Value(u32),
 
     /// Binds the listener on `io`, spawns the accept thread, and returns the heap-allocated
-    /// hub. Release with `stop`.
+    /// hub. Release with `stop`. Fails with `error.UnauthenticatedBind` for a non-loopback
+    /// `bind_address` without a `shared_secret`.
     pub fn start(io: Io, allocator: std.mem.Allocator, host: PrimaryHost, cfg: HubConfig) !*Hub {
         std.debug.assert(cfg.max_followers <= MAX_FOLLOWER_SLOTS);
+        if (cfg.bind_address[0] != 127 and cfg.shared_secret == null) return error.UnauthenticatedBind;
 
         const address: Io.net.IpAddress = .{ .ip4 = .{ .bytes = cfg.bind_address, .port = cfg.port } };
         var server = try address.listen(io, .{ .reuse_address = true });
@@ -417,17 +431,12 @@ pub const Hub = struct {
         setSockTimeout(fd, sys.SO.RCVTIMEO, HANDSHAKE_TIMEOUT_MS);
         setSockTimeout(fd, sys.SO.SNDTIMEO, self.cfg.ack_timeout_ms);
 
-        var req_buf: [@sizeOf(HandshakeRequest)]u8 = undefined;
-        const deadline_ms = sys.milliTimestamp() + @as(i64, HANDSHAKE_TIMEOUT_MS);
-        const handshake_read = self.readFullBefore(fd, &req_buf, deadline_ms);
-        _ = self.pending_handshakes.fetchSub(1, .acq_rel);
-        handshake_read catch {
+        const req = self.readHandshake(fd) orelse {
             sys.close(fd);
             return;
         };
-        const req = std.mem.bytesToValue(HandshakeRequest, &req_buf);
 
-        if (req.magic == BACKUP_MAGIC and req.version == PROTOCOL_VERSION) {
+        if (req.magic == BACKUP_MAGIC) {
             self.serveBackup(fd);
             return;
         }
@@ -464,6 +473,29 @@ pub const Hub = struct {
             self.unregister(follower);
             return;
         };
+    }
+
+    fn readHandshake(self: *Hub, fd: sys.fd_t) ?HandshakeRequest {
+        defer _ = self.pending_handshakes.fetchSub(1, .acq_rel);
+        const deadline_ms = sys.milliTimestamp() + @as(i64, HANDSHAKE_TIMEOUT_MS);
+
+        var req_buf: [@sizeOf(HandshakeRequest)]u8 = undefined;
+        self.readFullBefore(fd, &req_buf, deadline_ms) catch return null;
+        const req = std.mem.bytesToValue(HandshakeRequest, &req_buf);
+
+        if (!self.authenticate(fd, req, deadline_ms)) {
+            respond(fd, .rejected, 0);
+            return null;
+        }
+        return req;
+    }
+
+    fn authenticate(self: *Hub, fd: sys.fd_t, req: HandshakeRequest, deadline_ms: i64) bool {
+        const expected = self.cfg.shared_secret orelse return req.version == PROTOCOL_VERSION;
+        if (req.version != AUTHENTICATED_PROTOCOL_VERSION) return false;
+        var presented: [SHARED_SECRET_LEN]u8 = undefined;
+        self.readFullBefore(fd, &presented, deadline_ms) catch return false;
+        return std.crypto.timing_safe.eql([SHARED_SECRET_LEN]u8, presented, expected);
     }
 
     fn readFullBefore(self: *Hub, fd: sys.fd_t, buf: []u8, deadline_ms: i64) !void {
@@ -525,7 +557,7 @@ pub const Hub = struct {
     }
 
     fn judgeHandshake(self: *Hub, req: HandshakeRequest, boundary: wal.DurableBoundary) HandshakeStatus {
-        if (req.magic != HANDSHAKE_MAGIC or req.version != PROTOCOL_VERSION) return .rejected;
+        if (req.magic != HANDSHAKE_MAGIC) return .rejected;
         if (req.start_lsn > boundary.sequence) return .diverged;
         if (req.start_lsn < boundary.sequence) {
             var probe = wal_follow.FollowReader.init(self.io, self.allocator, self.host.data_dir, req.start_lsn) catch return .rejected;
@@ -729,6 +761,7 @@ const Follower = struct {
 
 /// Follower connection configuration. `replica_name` is copied (≤ `REPLICA_NAME_LEN`
 /// bytes); reconnect backoff doubles from `reconnect_min_ms` up to `reconnect_max_ms`.
+/// `shared_secret` must match the hub's `HubConfig.shared_secret` (both null, or equal).
 pub const ReceiverConfig = struct {
     leader_address: [4]u8,
     leader_port: u16,
@@ -736,6 +769,7 @@ pub const ReceiverConfig = struct {
     reconnect_min_ms: u64 = 200,
     reconnect_max_ms: u64 = 5000,
     ack_timeout_ms: u64 = 10_000,
+    shared_secret: ?[SHARED_SECRET_LEN]u8 = null,
 };
 
 /// Receiver lifecycle phase. `needs_rebootstrap`, `diverged`, and `failed` are terminal:
@@ -889,13 +923,12 @@ pub const Receiver = struct {
     fn session(self: *Receiver, fd: sys.fd_t) !void {
         setSockTimeouts(fd, self.cfg.ack_timeout_ms);
 
-        const req = HandshakeRequest{
+        try writeHandshake(fd, .{
             .magic = HANDSHAKE_MAGIC,
-            .version = PROTOCOL_VERSION,
             .start_lsn = self.host.wal.getSequence(),
             .replica_name = self.name,
-        };
-        try writeFull(fd, std.mem.asBytes(&req));
+            .shared_secret = self.cfg.shared_secret,
+        });
 
         var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
         try readFull(fd, &resp_buf);
@@ -1029,13 +1062,12 @@ pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig
     const fd = stream.socket.handle;
     setSockTimeouts(fd, cfg.ack_timeout_ms);
 
-    const req = HandshakeRequest{
+    try writeHandshake(fd, .{
         .magic = BACKUP_MAGIC,
-        .version = PROTOCOL_VERSION,
         .start_lsn = 0,
         .replica_name = name,
-    };
-    try writeFull(fd, std.mem.asBytes(&req));
+        .shared_secret = cfg.shared_secret,
+    });
 
     var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
     try readFull(fd, &resp_buf);
@@ -1078,6 +1110,24 @@ pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig
     }
 
     return .{ .wal_sequence = meta.wal_sequence };
+}
+
+const OutgoingHandshake = struct {
+    magic: u32,
+    start_lsn: u64,
+    replica_name: [REPLICA_NAME_LEN]u8,
+    shared_secret: ?[SHARED_SECRET_LEN]u8,
+};
+
+fn writeHandshake(fd: sys.fd_t, handshake: OutgoingHandshake) !void {
+    const req = HandshakeRequest{
+        .magic = handshake.magic,
+        .version = if (handshake.shared_secret == null) PROTOCOL_VERSION else AUTHENTICATED_PROTOCOL_VERSION,
+        .start_lsn = handshake.start_lsn,
+        .replica_name = handshake.replica_name,
+    };
+    try writeFull(fd, std.mem.asBytes(&req));
+    if (handshake.shared_secret) |secret| try writeFull(fd, &secret);
 }
 
 fn readLen(fd: sys.fd_t) !u64 {
@@ -1881,4 +1931,75 @@ test "a base backup request while another is running is refused at once instead 
     hub.backup_mutex.lockUncancelable(std.testing.io);
     defer hub.backup_mutex.unlock(std.testing.io);
     try std.testing.expectError(error.BackupRefused, fetchBaseBackup(std.testing.io, allocator, localReceiverConfig(hub), follower_dir));
+}
+
+test "a hub refuses to listen on a non-loopback address without a shared secret" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+
+    try std.testing.expectError(error.UnauthenticatedBind, Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{
+        .bind_address = .{ 0, 0, 0, 0 },
+    }));
+}
+
+test "a hub with a shared secret serves only followers that present it" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+    var tmp_follower = std.testing.tmpDir(.{});
+    defer tmp_follower.cleanup();
+    var tmp_backup = std.testing.tmpDir(.{});
+    defer tmp_backup.cleanup();
+
+    const secret: [SHARED_SECRET_LEN]u8 = @splat(0x5e);
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{
+        .bind_address = .{ 0, 0, 0, 0 },
+        .shared_secret = secret,
+    });
+    defer hub.stop();
+    try commitTestRecord(leader, 1, 1);
+
+    {
+        const conn = try connectLocal(hub.port());
+        defer conn.close(std.testing.io);
+        const resp = try rawHandshake(conn.socket.handle, "no-secret");
+        try std.testing.expectEqual(@intFromEnum(HandshakeStatus.rejected), resp.status);
+        try std.testing.expectEqual(@as(u64, 0), resp.durable_lsn);
+    }
+    {
+        const conn = try connectLocal(hub.port());
+        defer conn.close(std.testing.io);
+        const wrong: [SHARED_SECRET_LEN]u8 = @splat(0x5f);
+        try writeHandshake(conn.socket.handle, .{
+            .magic = HANDSHAKE_MAGIC,
+            .start_lsn = 0,
+            .replica_name = try buildReplicaName("wrong-secret"),
+            .shared_secret = wrong,
+        });
+        var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
+        try readFull(conn.socket.handle, &resp_buf);
+        const resp = std.mem.bytesToValue(HandshakeResponse, &resp_buf);
+        try std.testing.expectEqual(@intFromEnum(HandshakeStatus.rejected), resp.status);
+    }
+
+    var with_secret = localReceiverConfig(hub);
+    with_secret.shared_secret = secret;
+    {
+        const follower = try openStore(allocator, &tmp_follower);
+        defer closeStore(follower);
+        const recv = try Receiver.start(std.testing.io, allocator, try follower.replicaHost(follower, applyReplicaEntry), with_secret);
+        defer recv.stop();
+        try waitForApplied(recv, 1);
+    }
+
+    const backup_dir = try tmpDirPath(allocator, &tmp_backup);
+    defer allocator.free(backup_dir);
+    try std.testing.expectError(error.BackupRefused, fetchBaseBackup(std.testing.io, allocator, localReceiverConfig(hub), backup_dir));
+    try std.testing.expectEqual(@as(u64, 1), (try fetchBaseBackup(std.testing.io, allocator, with_secret, backup_dir)).wal_sequence);
 }
