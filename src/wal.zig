@@ -248,6 +248,9 @@ pub const WalWriter = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
+        // With nothing queued `swapAndFlush` returns before its own check, and the truncate below
+        // would raise the watermark over the records the failed flush lost.
+        if (self.fsync_failed) return error.WalFlushFailed;
         if (self.retain_floor.load(.acquire) < self.sequence) return error.WalRetainedByReplica;
 
         try self.swapAndFlush();
@@ -328,6 +331,9 @@ pub const WalWriter = struct {
     pub fn sync(self: *WalWriter) !void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
+        // Checked here, not in `swapAndFlush`: with nothing queued that returns early, and
+        // `deinit` calls it too, where a failure is already known and must not be logged again.
+        if (self.fsync_failed) return error.WalFlushFailed;
         try self.swapAndFlush();
     }
 
@@ -1466,4 +1472,29 @@ test "init returns an error when no descriptor is left for the direct-I/O reopen
     } else |err| {
         try std.testing.expectEqual(error.ProcessFdQuotaExceeded, err);
     }
+}
+
+test "after a failed flush with nothing queued, sync and truncateAfterCheckpoint refuse and the watermark stays" {
+    // Goal: a failed flush stays failed for every caller that could otherwise report the lost
+    // records durable. Method: lose one record to a failed sync, restore the descriptor, then
+    // call sync and truncateAfterCheckpoint with an empty queue and check the error, the
+    // published watermark and that the lost sequence still fails to await.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, false);
+    defer writer.deinit();
+
+    const lost = try writer.append(test_op, "lost");
+    const saved = breakFd(writer.file.handle);
+    const failed = writer.sync();
+    restoreFd(writer.file.handle, saved);
+    try std.testing.expectError(error.BadFileDescriptor, failed);
+
+    try std.testing.expectError(error.WalFlushFailed, writer.sync());
+    try std.testing.expectError(error.WalFlushFailed, writer.truncateAfterCheckpoint());
+    try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
+    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
 }
