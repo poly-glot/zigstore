@@ -1794,7 +1794,13 @@ test "a pressure flush waits for the WAL and writes no page whose record is not 
         w.fsync_failed = true;
         w.flush_failed_pub.store(true, .release);
     }
-    try std.testing.expectError(error.WalFlushFailed, store.flushPages());
+    // A valve that ignored the failure would block in the WAL wait for good; the release stands
+    // in for a flusher and wakes it into a success the expectation below rejects.
+    var release = wal.WaiterRelease{ .writer = w, .seq = store.last_applied_seq };
+    try release.start();
+    const flushed = store.flushPages();
+    release.finish();
+    try std.testing.expectError(error.WalFlushFailed, flushed);
     w.front.clearRetainingCapacity();
 }
 

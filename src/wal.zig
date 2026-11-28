@@ -1255,6 +1255,65 @@ fn restoreFd(fd: sys.fd_t, saved: sys.fd_t) void {
     _ = linux.close(saved);
 }
 
+/// Test aid for a durability wait that a missing failed-flush guard would leave blocked for
+/// good. It stands in for a flusher: it waits on `flush_cond`, which in these tests only a
+/// blocked waiter signals, and answers by marking `seq` durable. With the guard the waiter
+/// returns `WalFlushFailed` without signalling and `finish` sends the aid home unanswered;
+/// without it the waiter is woken into a success the test rejects, so the test fails at once
+/// instead of hanging, and no clock decides either outcome.
+pub const WaiterRelease = struct {
+    writer: *WalWriter,
+    seq: u64,
+    ready: bool = false,
+    finished: bool = false,
+    ready_cond: Io.Condition = .init,
+    thread: ?std.Thread = null,
+
+    /// Returns once the aid is registered on `flush_cond`, so the waiter's signal cannot be lost.
+    pub fn start(self: *WaiterRelease) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.writer.lock.lockUncancelable(self.writer.io);
+        defer self.writer.lock.unlock(self.writer.io);
+        while (!self.ready) self.ready_cond.waitUncancelable(self.writer.io, &self.writer.lock);
+    }
+
+    pub fn finish(self: *WaiterRelease) void {
+        {
+            self.writer.lock.lockUncancelable(self.writer.io);
+            defer self.writer.lock.unlock(self.writer.io);
+            self.finished = true;
+            self.writer.flush_cond.signal(self.writer.io);
+        }
+        self.thread.?.join();
+    }
+
+    fn run(self: *WaiterRelease) void {
+        const writer = self.writer;
+        writer.lock.lockUncancelable(writer.io);
+        defer writer.lock.unlock(writer.io);
+        self.ready = true;
+        self.ready_cond.signal(writer.io);
+        // `TimedCondition.wait` can return spuriously, so wait for the epoch to move: a signal
+        // from the waiter or from `finish`, each sent under the lock this check holds.
+        const seen = writer.flush_cond.epoch.load(.acquire);
+        while (writer.flush_cond.epoch.load(.acquire) == seen) writer.flush_cond.wait(writer.io, &writer.lock);
+        if (self.finished) return;
+        writer.last_durable_seq = self.seq;
+        writer.publishDurable();
+        writer.flush_done_cond.broadcast(writer.io);
+    }
+};
+
+/// Expects `awaitDurable(seq)` to refuse a sequence a failed flush lost, failing rather than
+/// hanging if the refusal is missing (see `WaiterRelease`).
+fn expectAwaitRefused(writer: *WalWriter, seq: u64) !void {
+    var release = WaiterRelease{ .writer = writer, .seq = seq };
+    try release.start();
+    const waited = writer.awaitDurable(seq);
+    release.finish();
+    try std.testing.expectError(error.WalFlushFailed, waited);
+}
+
 test "a failed flush stays failed: a later batch never makes the lost sequence durable" {
     // Goal: once a batch fails, no later write may raise the durable watermark past it.
     // Method: fail the sync of batch A by breaking the fd, restore the fd, try to write batch B,
@@ -1278,7 +1337,7 @@ test "a failed flush stays failed: a later batch never makes the lost sequence d
         _ = writer.append(test_op, "batch-b-3") catch {};
         writer.sync() catch {};
 
-        try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
+        try expectAwaitRefused(&writer, lost);
         try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
         try std.testing.expect(writer.flushFailedPublished());
     }
@@ -1365,7 +1424,7 @@ test "records queued behind a failed batch are never written or acknowledged" {
         writer.markDurable(queued);
         writer.lock.unlock(writer.io);
         try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
-        try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(queued));
+        try expectAwaitRefused(&writer, queued);
 
         // The queued records are dropped by hand: `deinit`'s final flush would refuse them
         // through the same guard `sync` just proved, and log that refusal as an error.
@@ -1468,5 +1527,5 @@ test "after a failed flush with nothing queued, sync and truncateAfterCheckpoint
     try std.testing.expectError(error.WalFlushFailed, writer.sync());
     try std.testing.expectError(error.WalFlushFailed, writer.truncateAfterCheckpoint());
     try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
-    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
+    try expectAwaitRefused(&writer, lost);
 }
