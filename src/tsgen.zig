@@ -67,7 +67,12 @@ pub fn writeOpKindMap(
 /// With `readYourWrites` enabled, reads fall back to the leader until the
 /// consumer reports (via `noteReplicaAppliedLsn`, fed from the replica's
 /// status/health op) that the replica has applied the session's last write LSN
-/// (recorded via `noteWriteLsn`). Unknown ops route to the leader.
+/// (recorded via `noteWriteLsn`). The fence keeps the latest report, not the
+/// highest, so a restarted, re-seeded or lagging replica that reports a lower LSN
+/// sends reads back to the leader; an out-of-order report can only do the same.
+/// One fence covers one replica: behind a load-balanced replica pool the reports
+/// come from different replicas, so read-your-writes needs one router per replica.
+/// Unknown ops route to the leader.
 pub fn writeReadWriteRouter(w: *std.Io.Writer, comptime name: []const u8) !void {
     try w.writeAll("export type Transport = (op: number, payload: Uint8Array) => Promise<Uint8Array>;\n\n");
     try w.print("export class {s} {{\n", .{name});
@@ -87,7 +92,7 @@ pub fn writeReadWriteRouter(w: *std.Io.Writer, comptime name: []const u8) !void 
         \\    }
         \\
         \\    noteReplicaAppliedLsn(lsn: bigint): void {
-        \\        if (lsn > this.replicaAppliedLsn) this.replicaAppliedLsn = lsn;
+        \\        this.replicaAppliedLsn = lsn;
         \\    }
         \\
         \\    send(op: number, payload: Uint8Array): Promise<Uint8Array> {
@@ -348,4 +353,14 @@ test "writeReadWriteRouter emits the neutral routed client with the LSN fence" {
     try std.testing.expect(std.mem.find(u8, out, "if (this.opKind[op] !== \"read\") return this.leader(op, payload);") != null);
     try std.testing.expect(std.mem.find(u8, out, "if (this.readYourWrites && this.replicaAppliedLsn < this.lastWriteLsn) return this.leader(op, payload);") != null);
     try std.testing.expect(std.mem.find(u8, out, "return this.replica(op, payload);") != null);
+}
+
+test "writeReadWriteRouter's fence follows the replica's latest report, so a lower one sends reads to the leader" {
+    var buf: [4096]u8 = undefined;
+    var fw: std.Io.Writer = .fixed(&buf);
+    try writeReadWriteRouter(&fw, "RoutedClient");
+    const out = fw.buffered();
+
+    try std.testing.expect(std.mem.find(u8, out, "noteReplicaAppliedLsn(lsn: bigint): void {\n        this.replicaAppliedLsn = lsn;\n    }") != null);
+    try std.testing.expect(std.mem.find(u8, out, "if (lsn > this.replicaAppliedLsn)") == null);
 }
