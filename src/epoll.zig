@@ -14,6 +14,9 @@ const MAX_ACCEPTS_PER_EVENT = 64;
 const MAX_RESPONSES_PER_WAKEUP = 16;
 const PARKED_POLL_MS: i32 = 25;
 
+/// Connection buffer pairs each reactor allocates at start-up (64 KiB request plus 256 KiB
+/// response each, so 80 MiB per reactor). Fixed per reactor, so total memory grows linearly
+/// with the reactor count; a reactor whose pool is full evicts its longest-idle connection.
 pub const BUFFER_POOL_SIZE: u16 = 256;
 
 const CONNECTION_TIMEOUT_S: i64 = 30;
@@ -143,7 +146,7 @@ pub const EpollServer = struct {
         };
         try sys.epollCtl(epoll_fd, sys.EPOLL.CTL_ADD, doorbell_fd, &doorbell_event);
 
-        const buf_pool_size: u32 = @max(BUFFER_POOL_SIZE, config.thread_count * 64);
+        const buf_pool_size: u32 = BUFFER_POOL_SIZE;
         const buffer_pairs = try allocator.alloc(connection.BufferPair, buf_pool_size);
         errdefer allocator.free(buffer_pairs);
         const buf_free_stack = try allocator.alloc(u16, buf_pool_size);
@@ -1040,4 +1043,15 @@ test "a stale event for an fd closed earlier in the batch never reaches a connec
     try std.testing.expect(!server.dispatchEvents(&batch, -1));
 
     try std.testing.expectEqual(server.buf_pool_size, server.fd_to_slot.count());
+}
+
+test "the buffer pool per reactor does not grow with thread_count" {
+    var ctx: u8 = 0;
+    const server = try EpollServer.create(std.testing.allocator, &ctx, .{
+        .process_frames = ParkTestHandler.processFrames,
+        .header_size = 8,
+    }, .{ .port = 0, .thread_count = 16 });
+    defer server.destroy();
+
+    try std.testing.expectEqual(@as(u32, BUFFER_POOL_SIZE), server.buf_pool_size);
 }
