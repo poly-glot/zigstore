@@ -55,7 +55,9 @@ fn check(rc: usize) Error!usize {
         .ISDIR => error.IsDir,
         .ACCES, .PERM => error.AccessDenied,
         .OPNOTSUPP, .NOSYS => error.OperationNotSupported,
-        .NOSPC => error.NoSpaceLeft,
+        // A file past the filesystem's size cap will not fit either, and callers that reserve
+        // space (`fallocate`) already handle that as `NoSpaceLeft`.
+        .NOSPC, .FBIG => error.NoSpaceLeft,
         .IO => error.InputOutput,
         .CONNRESET => error.ConnectionReset,
         .PIPE => error.BrokenPipe,
@@ -288,4 +290,14 @@ test "the reactor clock is monotonic, so a wall-clock step cannot move its deadl
     try std.testing.expect(@abs(milliTimestamp() - reference_ms) < 5 * std.time.ms_per_s);
     try std.testing.expect(@abs(timestamp() - @as(i64, @intCast(reference.sec))) < 5);
     try std.testing.expect(@abs(@divTrunc(nanoTimestamp(), std.time.ns_per_ms) - reference_ms) < 5 * std.time.ms_per_s);
+}
+
+test "check reports a file past the filesystem's size cap as NoSpaceLeft" {
+    // Goal: EFBIG (a base backup longer than ext4's 16 TiB file cap, say) must reach callers as
+    // the "will not fit" error they handle, not as Unexpected. Method: feed check the raw return
+    // value a syscall gives for EFBIG, and for ENOSPC beside it.
+    const efbig: usize = @bitCast(-@as(isize, @intFromEnum(linux.E.FBIG)));
+    const enospc: usize = @bitCast(-@as(isize, @intFromEnum(linux.E.NOSPC)));
+    try std.testing.expectError(error.NoSpaceLeft, check(efbig));
+    try std.testing.expectError(error.NoSpaceLeft, check(enospc));
 }
