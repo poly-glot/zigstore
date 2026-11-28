@@ -85,6 +85,8 @@ const MAX_FOLLOWER_SLOTS = 64;
 
 const HANDSHAKE_TIMEOUT_MS: u64 = 5000;
 
+const MAX_PENDING_HANDSHAKES = 16;
+
 const ACCEPT_POLL_MS: u64 = 100;
 
 const STOP_POLL_NS: u64 = 20 * std.time.ns_per_ms;
@@ -277,7 +279,8 @@ pub const Hub = struct {
     followers_mutex: Io.Mutex,
     followers: [MAX_FOLLOWER_SLOTS]?*Follower,
     backup_mutex: Io.Mutex,
-    backup_group: Io.Group,
+    connection_group: Io.Group,
+    pending_handshakes: std.atomic.Value(u32),
 
     /// Binds the listener on `io`, spawns the accept thread, and returns the heap-allocated
     /// hub. Release with `stop`.
@@ -308,7 +311,8 @@ pub const Hub = struct {
             .followers_mutex = .init,
             .followers = @splat(null),
             .backup_mutex = .init,
-            .backup_group = .init,
+            .connection_group = .init,
+            .pending_handshakes = .init(0),
         };
 
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
@@ -326,7 +330,7 @@ pub const Hub = struct {
         self.accept_thread.join();
         sys.close(self.listener_fd);
 
-        self.backup_group.await(self.io) catch {};
+        self.connection_group.await(self.io) catch {};
 
         var live: [MAX_FOLLOWER_SLOTS]?*Follower = @splat(null);
         {
@@ -395,7 +399,16 @@ pub const Hub = struct {
                     continue;
                 },
             };
-            self.handleConnection(fd);
+            if (self.pending_handshakes.fetchAdd(1, .acq_rel) >= MAX_PENDING_HANDSHAKES) {
+                _ = self.pending_handshakes.fetchSub(1, .acq_rel);
+                sys.close(fd);
+                continue;
+            }
+            self.connection_group.concurrent(self.io, handleConnection, .{ self, fd }) catch |err| {
+                log.warn("replication: handshake thread spawn failed: {}", .{err});
+                _ = self.pending_handshakes.fetchSub(1, .acq_rel);
+                sys.close(fd);
+            };
         }
     }
 
@@ -405,19 +418,17 @@ pub const Hub = struct {
         setSockTimeout(fd, sys.SO.SNDTIMEO, self.cfg.ack_timeout_ms);
 
         var req_buf: [@sizeOf(HandshakeRequest)]u8 = undefined;
-        readFull(fd, &req_buf) catch {
+        const deadline_ms = sys.milliTimestamp() + @as(i64, HANDSHAKE_TIMEOUT_MS);
+        const handshake_read = self.readFullBefore(fd, &req_buf, deadline_ms);
+        _ = self.pending_handshakes.fetchSub(1, .acq_rel);
+        handshake_read catch {
             sys.close(fd);
             return;
         };
         const req = std.mem.bytesToValue(HandshakeRequest, &req_buf);
 
         if (req.magic == BACKUP_MAGIC and req.version == PROTOCOL_VERSION) {
-            self.backup_group.concurrent(self.io, serveBackupThread, .{ self, fd }) catch |err| {
-                log.err("replication: backup thread spawn failed: {}", .{err});
-                respond(fd, .rejected, 0);
-                sys.close(fd);
-                return;
-            };
+            self.serveBackup(fd);
             return;
         }
 
@@ -455,7 +466,21 @@ pub const Hub = struct {
         };
     }
 
-    fn serveBackupThread(self: *Hub, fd: sys.fd_t) void {
+    fn readFullBefore(self: *Hub, fd: sys.fd_t, buf: []u8, deadline_ms: i64) !void {
+        var off: usize = 0;
+        while (off < buf.len) {
+            if (self.shutdown.load(.acquire)) return error.HubStopping;
+            const remaining_ms = deadline_ms - sys.milliTimestamp();
+            if (remaining_ms <= 0) return error.HandshakeTimeout;
+            var fds = [_]sys.pollfd{.{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }};
+            if (try sys.poll(&fds, @intCast(@min(remaining_ms, ACCEPT_POLL_MS))) == 0) continue;
+            const n = try sys.read(fd, buf[off..]);
+            if (n == 0) return error.ConnectionClosed;
+            off += n;
+        }
+    }
+
+    fn serveBackup(self: *Hub, fd: sys.fd_t) void {
         defer sys.close(fd);
 
         const shost = self.host.snapshot_host orelse {
@@ -463,7 +488,10 @@ pub const Hub = struct {
             return;
         };
 
-        self.backup_mutex.lockUncancelable(self.io);
+        if (!self.backup_mutex.tryLock()) {
+            respond(fd, .rejected, 0);
+            return;
+        }
         defer self.backup_mutex.unlock(self.io);
 
         const result = snapshot.forceBaseBackup(shost) catch |err| {
@@ -1764,4 +1792,93 @@ test "a reaped follower does not block the next registration" {
 test "a hub binds loopback unless told otherwise" {
     const cfg = HubConfig{};
     try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, cfg.bind_address);
+}
+
+fn rawHandshake(fd: sys.fd_t, name: []const u8) !HandshakeResponse {
+    const req = HandshakeRequest{
+        .magic = HANDSHAKE_MAGIC,
+        .version = PROTOCOL_VERSION,
+        .start_lsn = 0,
+        .replica_name = try buildReplicaName(name),
+    };
+    try writeFull(fd, std.mem.asBytes(&req));
+    var resp_buf: [@sizeOf(HandshakeResponse)]u8 = undefined;
+    try readFull(fd, &resp_buf);
+    return std.mem.bytesToValue(HandshakeResponse, &resp_buf);
+}
+
+test "idle sockets on the replication port do not delay another follower's handshake" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{});
+    defer hub.stop();
+
+    var idle: [3]Io.net.Stream = undefined;
+    for (&idle) |*stream| stream.* = try connectLocal(hub.port());
+    defer for (idle) |stream| stream.close(std.testing.io);
+    sleepNs(50 * std.time.ns_per_ms);
+
+    const prompt = try connectLocal(hub.port());
+    defer prompt.close(std.testing.io);
+    const started = Io.Clock.awake.now(std.testing.io);
+    const resp = try rawHandshake(prompt.socket.handle, "prompt");
+    const elapsed_ms = @divTrunc(started.untilNow(std.testing.io, .awake).toNanoseconds(), std.time.ns_per_ms);
+
+    try std.testing.expectEqual(@intFromEnum(HandshakeStatus.accepted), resp.status);
+    try std.testing.expect(elapsed_ms < 2000);
+}
+
+test "a handshake drip-fed one byte at a time is cut off at its deadline" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{});
+    defer hub.stop();
+
+    const drip = try connectLocal(hub.port());
+    defer drip.close(std.testing.io);
+    const fd = drip.socket.handle;
+
+    const started = Io.Clock.awake.now(std.testing.io);
+    var closed_by_hub = false;
+    for (0..@sizeOf(HandshakeRequest) - 1) |_| {
+        _ = std.os.linux.sendto(fd, "Z", 1, std.os.linux.MSG.NOSIGNAL, null, 0);
+        var fds = [_]sys.pollfd{.{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }};
+        if (try sys.poll(&fds, 1000) > 0) {
+            closed_by_hub = true;
+            break;
+        }
+        if (started.untilNow(std.testing.io, .awake).toNanoseconds() > 10 * std.time.ns_per_s) break;
+    }
+    const elapsed_ms = @divTrunc(started.untilNow(std.testing.io, .awake).toNanoseconds(), std.time.ns_per_ms);
+
+    try std.testing.expect(closed_by_hub);
+    try std.testing.expect(elapsed_ms < HANDSHAKE_TIMEOUT_MS + 2000);
+}
+
+test "a base backup request while another is running is refused at once instead of queueing" {
+    const allocator = std.testing.allocator;
+    var tmp_leader = std.testing.tmpDir(.{});
+    defer tmp_leader.cleanup();
+    var tmp_follower = std.testing.tmpDir(.{});
+    defer tmp_follower.cleanup();
+
+    const leader = try openStore(allocator, &tmp_leader);
+    defer closeStore(leader);
+    const hub = try Hub.start(std.testing.io, allocator, try leader.primaryHost(), .{});
+    defer hub.stop();
+
+    const follower_dir = try tmpDirPath(allocator, &tmp_follower);
+    defer allocator.free(follower_dir);
+
+    hub.backup_mutex.lockUncancelable(std.testing.io);
+    defer hub.backup_mutex.unlock(std.testing.io);
+    try std.testing.expectError(error.BackupRefused, fetchBaseBackup(std.testing.io, allocator, localReceiverConfig(hub), follower_dir));
 }
