@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const sys = @import("sys.zig");
+const snapshot = @import("snapshot.zig");
 const TimedCondition = @import("timed_condition.zig").TimedCondition;
 
 const log = std.log.scoped(.wal);
@@ -547,7 +548,11 @@ pub const WalWriter = struct {
     fn openOrCreateFile(io: Io, path: []const u8) !Io.File {
         return Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write }) catch |err| switch (err) {
             error.FileNotFound => {
-                return try Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false });
+                const created = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false });
+                // The records are fdatasync'd, but the new directory entry is not: without this
+                // a power loss after the first acknowledged commit could lose wal.bin itself.
+                snapshot.fsyncDir(Io.Dir.path.dirname(path) orelse ".");
+                return created;
             },
             else => return err,
         };
