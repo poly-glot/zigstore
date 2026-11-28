@@ -278,6 +278,9 @@ pub const WalWriter = struct {
         defer self.lock.unlock(self.io);
 
         while (self.appends_paused) self.append_cond.waitUncancelable(self.io, &self.lock);
+        // A failed flush is permanent: no later record may be written after the hole, or a
+        // later success would make the lost record look durable.
+        if (self.fsync_failed) return error.WalFlushFailed;
         try self.front.ensureUnusedCapacity(self.allocator, HEADER_SIZE + data.len);
 
         self.sequence += 1;
@@ -372,6 +375,7 @@ pub const WalWriter = struct {
         }
 
         if (self.front.items.len == 0) return;
+        if (self.fsync_failed) return error.WalFlushFailed;
 
         const flush_seq = self.pending_max_seq;
 
@@ -393,6 +397,8 @@ pub const WalWriter = struct {
     }
 
     fn markDurable(self: *WalWriter, flush_seq: u64) void {
+        // The watermark covers every sequence below it, so it must never pass a failed batch.
+        if (self.fsync_failed) return;
         if (flush_seq > self.last_durable_seq) self.last_durable_seq = flush_seq;
         self.durable_offset = self.write_offset;
         self.publishDurable();
@@ -452,6 +458,13 @@ pub const WalWriter = struct {
         while (!self.shutdown.load(.acquire)) {
             self.lock.lockUncancelable(self.io);
 
+            // After a failure the flusher writes nothing more: in direct-I/O mode a later batch
+            // would overwrite the failed one at the same offset and replay would never see it.
+            if (self.fsync_failed) {
+                self.lock.unlock(self.io);
+                break;
+            }
+
             if (self.entry_count < self.batch_size and !self.shutdown.load(.acquire)) {
                 self.flush_cond.timedWait(self.io, &self.lock, 2 * std.time.ns_per_ms);
             }
@@ -487,7 +500,7 @@ pub const WalWriter = struct {
         }
 
         self.lock.lockUncancelable(self.io);
-        if (self.front.items.len > 0) {
+        if (self.front.items.len > 0 and !self.fsync_failed) {
             const flush_seq = self.pending_max_seq;
             const tmp = self.front;
             self.front = self.back;
@@ -1194,4 +1207,78 @@ test "valid records more than a batch beyond a corrupt record refuse recovery wi
     }
 
     try std.testing.expectError(error.WalCorrupt, WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false));
+}
+
+// Swap `fd` for a read-only `/dev/null` so the next write through it fails with EBADF, the way
+// a storage fault would; `restoreFd` puts the real file back.
+fn breakFd(fd: sys.fd_t) sys.fd_t {
+    const linux = std.os.linux;
+    const saved: sys.fd_t = @intCast(linux.dup(fd));
+    const read_only: sys.fd_t = @intCast(linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0));
+    _ = linux.dup2(read_only, fd);
+    _ = linux.close(read_only);
+    return saved;
+}
+
+fn restoreFd(fd: sys.fd_t, saved: sys.fd_t) void {
+    const linux = std.os.linux;
+    _ = linux.dup2(saved, fd);
+    _ = linux.close(saved);
+}
+
+test "a failed flush stays failed: a later batch never makes the lost sequence durable" {
+    // Goal: once a batch fails, no later write may raise the durable watermark past it.
+    // Method: fail the sync of batch A by breaking the fd, restore the fd, try to write batch B,
+    // then wait for A's last sequence and check the published watermark, for both I/O modes.
+    for ([_]bool{ true, false }) |direct| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir);
+
+        var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, direct);
+        defer writer.deinit();
+
+        _ = try writer.append(test_op, "batch-a-1");
+        const lost = try writer.append(test_op, "batch-a-2");
+        const saved = breakFd(writer.file.handle);
+        const failed = writer.sync();
+        restoreFd(writer.file.handle, saved);
+        try std.testing.expectError(error.BadFileDescriptor, failed);
+
+        _ = writer.append(test_op, "batch-b-3") catch {};
+        writer.sync() catch {};
+
+        try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
+        try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
+        try std.testing.expect(writer.flushFailedPublished());
+    }
+}
+
+test "the flusher writes nothing once a flush has failed" {
+    // Goal: the background flusher must not write or acknowledge anything after a failure.
+    // Method: fail a sync by breaking the fd, restore the fd, start the flusher, append again,
+    // give the flusher time to run, then check both sequences fail and the file stays empty.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, false);
+    defer writer.deinit();
+
+    const lost = try writer.append(test_op, "lost");
+    const saved = breakFd(writer.file.handle);
+    const failed = writer.sync();
+    restoreFd(writer.file.handle, saved);
+    try std.testing.expectError(error.BadFileDescriptor, failed);
+
+    try writer.startFlusher();
+    const later = writer.append(test_op, "later") catch lost + 1;
+    sleepMs(50);
+
+    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
+    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(later));
+    try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
+    try std.testing.expectEqual(@as(u64, 0), try writer.file.length(std.testing.io));
 }
