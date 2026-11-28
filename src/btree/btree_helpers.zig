@@ -39,19 +39,22 @@ pub fn truncate(self: *BPlusTree, allocator: std.mem.Allocator) !void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
 
-    if (self.root_page != INVALID_PAGE) {
-        try freeSubtree(self, allocator, self.root_page);
-    }
-
+    // Install the empty root before freeing anything. Freeing dirties every page it frees, so a
+    // tree larger than the cache's clean frames fails part way with CacheFull; the pages not yet
+    // freed are then leaked, which is harmless, but the root never points at a freed page that
+    // another tree sharing the free list could reuse.
     const new_root_id = try self.free_list.allocPage();
     const new_root = try self.cache.getPageMut(new_root_id);
     page.initLeaf(new_root, new_root_id);
     self.cache.unpinPage(new_root_id);
 
+    const old_root = self.root_page;
     self.root_page = new_root_id;
     self.entry_count = 0;
     self.cached_rightmost_leaf = INVALID_PAGE;
     self.cached_rightmost_path = .{};
+
+    if (old_root != INVALID_PAGE) try freeSubtree(self, allocator, old_root);
 }
 
 pub fn freeSubtree(self: *BPlusTree, allocator: std.mem.Allocator, page_id: PageId) !void {
@@ -125,4 +128,62 @@ pub fn rangeScan(self: *BPlusTree, start_key: []const u8, end_key: ?[]const u8) 
 
 pub fn getMutablePage(self: *BPlusTree, pid: PageId) !*Page {
     return self.cache.getPageMut(pid);
+}
+
+fn createTestFile(tmp: *std.testing.TmpDir, name: []const u8) !std.Io.File {
+    return tmp.dir.createFile(std.testing.io, name, .{ .read = true });
+}
+
+fn countRows(tree: *BPlusTree) !u64 {
+    var iterator = try tree.rangeScan("", null);
+    defer iterator.deinit();
+    var rows: u64 = 0;
+    while (try iterator.next()) |_| rows += 1;
+    return rows;
+}
+
+test "a truncate that fails part way leaves an empty tree, never a root over freed pages" {
+    // Goal: truncate must not leave the root pointing at pages already on the free list, where
+    // another tree can reuse them. Method: build a tree larger than the cache's clean frames so
+    // freeing it fails with CacheFull, then check the tree is empty and stays empty while a
+    // second tree sharing the free list allocates pages.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try createTestFile(&tmp, "tree.db");
+    defer file.close(io);
+    try file.setLength(io, page.PAGE_SIZE);
+    const journal = try createTestFile(&tmp, "checkpoint.journal");
+    defer journal.close(io);
+    const header_page: [page.PAGE_SIZE]u8 = @splat(0);
+
+    var cache = try page_cache.PageCache.init(io, std.testing.allocator, file, page_cache.NUM_SHARDS * 8);
+    defer cache.deinit();
+    var fl = freelist.FreeList.init(io, &cache, INVALID_PAGE);
+    var tree = BPlusTree.init(io, &cache, &fl, INVALID_PAGE);
+
+    var key: [8]u8 = undefined;
+    const value: [400]u8 = @splat('v');
+    for (0..40_000) |i| {
+        std.mem.writeInt(u64, &key, i, .big);
+        try tree.insert(&key, &value);
+        if (cache.dirtyPressureHigh()) try cache.checkpoint(journal, &header_page);
+    }
+    try cache.checkpoint(journal, &header_page);
+
+    const old_root = tree.root_page;
+    try std.testing.expectError(error.CacheFull, tree.truncate(std.testing.allocator));
+    try cache.checkpoint(journal, &header_page);
+    try std.testing.expect(tree.root_page != old_root);
+    try std.testing.expectEqual(@as(u64, 0), tree.entry_count);
+    try std.testing.expectEqual(@as(u64, 0), try countRows(&tree));
+
+    var other = BPlusTree.init(io, &cache, &fl, INVALID_PAGE);
+    for (0..20_000) |i| {
+        std.mem.writeInt(u64, &key, 1_000_000 + i, .big);
+        try other.insert(&key, "other");
+        if (cache.dirtyPressureHigh()) try cache.checkpoint(journal, &header_page);
+    }
+    try std.testing.expectEqual(@as(u64, 0), try countRows(&tree));
+    try std.testing.expectEqual(@as(u64, 20_000), try countRows(&other));
 }
