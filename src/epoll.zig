@@ -66,6 +66,7 @@ pub const EpollServer = struct {
     listen_fd: sys.fd_t,
     doorbell_fd: sys.fd_t,
     parked_count: u32 = 0,
+    stop_requested: std.atomic.Value(bool) = .init(false),
     connections: [MAX_CONNECTIONS]connection.Connection,
 
     fd_to_slot: std.AutoHashMap(sys.fd_t, u16),
@@ -166,6 +167,7 @@ pub const EpollServer = struct {
         server.listen_fd = listen_fd;
         server.doorbell_fd = doorbell_fd;
         server.parked_count = 0;
+        server.stop_requested = .init(false);
         server.buffer_pairs = buffer_pairs;
         server.free_stack = buf_free_stack;
         server.buf_pool_size = buf_pool_size;
@@ -230,7 +232,7 @@ pub const EpollServer = struct {
 
         log.info("Entering event loop", .{});
 
-        while (!signal.shutdownRequested()) {
+        while (!signal.shutdownRequested() and !self.stop_requested.load(.acquire)) {
             const timeout_ms: i32 = if (self.parked_count > 0) PARKED_POLL_MS else 1000;
             const n = try sys.epollWait(self.epoll_fd, &events, timeout_ms);
 
@@ -397,6 +399,14 @@ pub const EpollServer = struct {
     pub fn ringDoorbell(self: *Self) void {
         const one: u64 = 1;
         _ = sys.write(self.doorbell_fd, std.mem.asBytes(&one)) catch {};
+    }
+
+    /// Asks this reactor's `run` to return after its current iteration, without the process-wide
+    /// shutdown signal. Safe to call from any thread; the doorbell wakes a reactor blocked in
+    /// `epoll_wait`.
+    pub fn stop(self: *Self) void {
+        self.stop_requested.store(true, .release);
+        self.ringDoorbell();
     }
 
     /// Scans parked connections and releases (or fails) each whose gate the handler now clears.

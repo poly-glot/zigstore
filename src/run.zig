@@ -58,19 +58,61 @@ pub fn run(
     var reactor_threads = try allocator.alloc(std.Thread, num_reactors - 1);
     defer allocator.free(reactor_threads);
 
+    var spawned: usize = 0;
+    defer for (reactor_threads[0..spawned]) |t| t.join();
+    errdefer for (reactors) |r| r.stop();
+
     for (reactors[1..], 0..) |r, i| {
-        reactor_threads[i] = std.Thread.spawn(.{}, runReactor, .{r}) catch |err| {
-            log.err("Failed to spawn reactor thread: {}", .{err});
-            return err;
-        };
+        reactor_threads[i] = try std.Thread.spawn(.{}, runReactor, .{r});
+        spawned += 1;
     }
 
-    reactors[0].run() catch |err| {
-        log.err("Primary reactor error: {}", .{err});
-        return err;
-    };
+    try reactors[0].run();
 
-    for (reactor_threads) |t| t.join();
+    for (reactor_threads[0..spawned]) |t| t.join();
+    spawned = 0;
 
     log.info("Shutdown complete.", .{});
+}
+
+const sys = @import("sys.zig");
+const connection = @import("connection.zig");
+
+fn countThreads() usize {
+    var dir = std.Io.Dir.cwd().openDir(std.testing.io, "/proc/self/task", .{ .iterate = true }) catch return 0;
+    defer dir.close(std.testing.io);
+    var iterator = dir.iterate();
+    var count: usize = 0;
+    while (iterator.next(std.testing.io) catch null) |_| count += 1;
+    return count;
+}
+
+const StartupFailureProbe = struct {
+    var threads_before_spawn: usize = 0;
+    var threads_before_free: usize = 0;
+
+    fn processFrames(_: *anyopaque, _: *connection.Connection) void {}
+
+    fn breakPrimary(_: *anyopaque, reactors: []*epoll.EpollServer) void {
+        threads_before_spawn = countThreads();
+        sys.close(reactors[0].epoll_fd);
+        reactors[0].epoll_fd = sys.eventfd(0) catch unreachable;
+    }
+
+    fn recordThreads(_: *anyopaque) void {
+        threads_before_free = countThreads();
+    }
+};
+
+test "run stops and joins the reactor threads it started before it frees them on a start-up error" {
+    var ctx: u8 = 0;
+    const handler = epoll.Handler{ .process_frames = StartupFailureProbe.processFrames, .header_size = 8 };
+    const config = ServerConfig{ .port = 0, .thread_count = 4 };
+
+    try std.testing.expectError(error.InvalidArgument, run(void, &ctx, handler, config, .{
+        .on_reactors_up = StartupFailureProbe.breakPrimary,
+        .on_reactors_down = StartupFailureProbe.recordThreads,
+    }));
+    try std.testing.expect(StartupFailureProbe.threads_before_spawn > 0);
+    try std.testing.expectEqual(StartupFailureProbe.threads_before_spawn, StartupFailureProbe.threads_before_free);
 }
