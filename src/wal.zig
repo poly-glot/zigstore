@@ -1312,6 +1312,40 @@ fn writeOffsetLocked(writer: *WalWriter) u64 {
     return writer.write_offset;
 }
 
+/// Counts flush attempts the flusher makes after a failure. On a broken descriptor every attempt
+/// fails and fires the notifier; stopping the flusher there ends a loop that ignored the failure
+/// instead of leaving it to spin.
+const FlushAttemptProbe = struct {
+    writer: *WalWriter,
+    attempts: u32 = 0,
+
+    fn fire(ctx: *anyopaque) void {
+        const probe: *FlushAttemptProbe = @ptrCast(@alignCast(ctx));
+        probe.attempts += 1;
+        probe.writer.shutdown.store(true, .release);
+    }
+};
+
+test "append refuses a record once a flush has failed" {
+    // Goal: no record may take a sequence after a failed flush, or a later successful batch could
+    // write it after the hole. Method: mark the flush failed, append, and check the error and
+    // that neither the sequence nor the queued bytes moved.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, false);
+    defer writer.deinit();
+    writer.lock.lockUncancelable(writer.io);
+    writer.fsync_failed = true;
+    writer.lock.unlock(writer.io);
+
+    try std.testing.expectError(error.WalFlushFailed, writer.append(test_op, "after-the-hole"));
+    try std.testing.expectEqual(@as(u64, 0), writer.getSequence());
+    try std.testing.expectEqual(@as(usize, 0), writer.front.items.len);
+}
+
 test "records queued behind a failed batch are never written or acknowledged" {
     // Goal: records appended while a failing batch was in flight sit in `front` after the
     // failure; no path (sync, the flusher loop, the flusher's final drain, markDurable) may
@@ -1337,8 +1371,16 @@ test "records queued behind a failed batch are never written or acknowledged" {
         try std.testing.expectError(error.WalFlushFailed, writer.sync());
         try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
 
-        try writer.startFlusher();
-        sleepMs(50);
+        // The flusher runs on this thread with the descriptor broken. With its guards it returns
+        // at once without a flush attempt; without them each attempt fails, fires the probe, and
+        // the probe stops the loop, so the outcome never depends on how long the test waits.
+        var probe = FlushAttemptProbe{ .writer = &writer };
+        writer.notifier = .{ .ctx = &probe, .notify_fn = FlushAttemptProbe.fire };
+        const saved = breakFd(writer.file.handle);
+        writer.flusherLoop();
+        restoreFd(writer.file.handle, saved);
+        writer.notifier = null;
+        try std.testing.expectEqual(@as(u32, 0), probe.attempts);
         try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
 
         writer.lock.lockUncancelable(writer.io);
