@@ -26,35 +26,32 @@ pub const ServerConfig = struct {
     const MAX_TRUSTED_IPS = 16;
 
     /// Build a config from the process environment map `env` (`std.process.Init.environ_map`),
-    /// reading keys under `prefix` (e.g. `"ZIGSTORE_"` reads `ZIGSTORE_PORT`). Falls back to the struct defaults
-    /// on absent or unparseable values; a zero thread count resolves to the
-    /// host CPU count, capped at 32.
+    /// reading keys under `prefix` (e.g. `"ZIGSTORE_"` reads `ZIGSTORE_PORT`). Numbers and IPv4
+    /// octets must be plain decimal digits. An absent value keeps the struct default; an
+    /// unparseable one keeps it too and logs a warning naming the key. A zero thread count
+    /// resolves to the host CPU count, capped at 32.
     pub fn fromEnv(comptime prefix: []const u8, env: *const std.process.Environ.Map) ServerConfig {
-        var config = ServerConfig{};
-        if (env.get(prefix ++ "PORT")) |v| {
-            config.port = std.fmt.parseInt(u16, v, 10) catch 8080;
-        }
-        if (env.get(prefix ++ "CACHE_SIZE_MB")) |v| {
-            config.cache_size_mb = std.fmt.parseInt(u32, v, 10) catch 256;
-        }
-        if (env.get(prefix ++ "THREAD_COUNT")) |v| {
-            config.thread_count = std.fmt.parseInt(u32, v, 10) catch 0;
-        }
+        const defaults = ServerConfig{};
+        var config = defaults;
+        config.port = envNumber(u16, env, prefix ++ "PORT", defaults.port);
+        config.cache_size_mb = envNumber(u32, env, prefix ++ "CACHE_SIZE_MB", defaults.cache_size_mb);
+        config.thread_count = envNumber(u32, env, prefix ++ "THREAD_COUNT", defaults.thread_count);
         if (config.thread_count == 0) {
             const max_threads: u32 = 32;
             config.thread_count = @intCast(@min(std.Thread.getCpuCount() catch 8, max_threads));
         }
-        if (env.get(prefix ++ "SNAPSHOT_INTERVAL_S")) |v| {
-            config.snapshot_interval_s = std.fmt.parseInt(u32, v, 10) catch 300;
-        }
-        if (env.get(prefix ++ "WAL_SYNC_INTERVAL_MS")) |v| {
-            config.wal_sync_interval_ms = std.fmt.parseInt(u32, v, 10) catch 50;
-        }
-        if (env.get(prefix ++ "WAL_BATCH_SIZE")) |v| {
-            config.wal_batch_size = std.fmt.parseInt(u32, v, 10) catch 256;
-        }
+        config.snapshot_interval_s = envNumber(u32, env, prefix ++ "SNAPSHOT_INTERVAL_S", defaults.snapshot_interval_s);
+        config.wal_sync_interval_ms = envNumber(u32, env, prefix ++ "WAL_SYNC_INTERVAL_MS", defaults.wal_sync_interval_ms);
+        config.wal_batch_size = envNumber(u32, env, prefix ++ "WAL_BATCH_SIZE", defaults.wal_batch_size);
         if (env.get(prefix ++ "BIND")) |v| {
-            config.bind_address = parseIpv4(v) orelse .{ 127, 0, 0, 1 };
+            config.bind_address = parseIpv4(v) orelse blk: {
+                log.warn("{s}='{s}' is not an IPv4 address; binding {d}.{d}.{d}.{d}", .{
+                    prefix ++ "BIND",         v,
+                    defaults.bind_address[0], defaults.bind_address[1],
+                    defaults.bind_address[2], defaults.bind_address[3],
+                });
+                break :blk defaults.bind_address;
+            };
         }
         if (env.get(prefix ++ "TRUSTED")) |v| {
             config.parseTrustedIps(v);
@@ -122,6 +119,22 @@ pub const ServerConfig = struct {
     }
 };
 
+fn envNumber(comptime T: type, env: *const std.process.Environ.Map, comptime key: []const u8, default: T) T {
+    const raw = env.get(key) orelse return default;
+    return parseDecimal(T, raw) orelse {
+        log.warn("{s}='{s}' is not a decimal {s}; using {d}", .{ key, raw, @typeName(T), default });
+        return default;
+    };
+}
+
+fn parseDecimal(comptime T: type, s: []const u8) ?T {
+    if (s.len == 0) return null;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+    }
+    return std.fmt.parseInt(T, s, 10) catch null;
+}
+
 fn octetsToU32(a: [4]u8) u32 {
     return (@as(u32, a[0]) << 24) | (@as(u32, a[1]) << 16) | (@as(u32, a[2]) << 8) | @as(u32, a[3]);
 }
@@ -135,7 +148,7 @@ fn maskU32(prefix: u6) u32 {
 fn parseCidr(s: []const u8) ?Cidr {
     const slash = std.mem.findScalar(u8, s, '/') orelse return null;
     const ip = parseIpv4(s[0..slash]) orelse return null;
-    const prefix = std.fmt.parseInt(u6, s[slash + 1 ..], 10) catch return null;
+    const prefix = parseDecimal(u6, s[slash + 1 ..]) orelse return null;
     if (prefix > 32) return null;
     return Cidr{ .network = octetsToU32(ip) & maskU32(prefix), .prefix = prefix };
 }
@@ -147,13 +160,13 @@ fn parseIpv4(s: []const u8) ?[4]u8 {
     for (s, 0..) |c, i| {
         if (c == '.') {
             if (idx >= 3) return null;
-            octets[idx] = std.fmt.parseInt(u8, s[start..i], 10) catch return null;
+            octets[idx] = parseDecimal(u8, s[start..i]) orelse return null;
             idx += 1;
             start = i + 1;
         }
     }
     if (idx != 3) return null;
-    octets[3] = std.fmt.parseInt(u8, s[start..], 10) catch return null;
+    octets[3] = parseDecimal(u8, s[start..]) orelse return null;
     return octets;
 }
 
@@ -258,4 +271,29 @@ test "parseCidr rejects malformed tokens" {
     try std.testing.expect(parseCidr("10.0.0.0/33") == null);
     try std.testing.expect(parseCidr("10.0.0.0/abc") == null);
     try std.testing.expect(parseCidr("not-an-ip/24") == null);
+}
+
+test "IPv4 octets and CIDR prefixes accept only decimal digits" {
+    try std.testing.expect(parseIpv4("+10.0.0.1") == null);
+    try std.testing.expect(parseIpv4("1_0.0.0.1") == null);
+    try std.testing.expect(parseIpv4("10.0.0.+1") == null);
+    try std.testing.expect(parseIpv4("10.0.0.1 ") == null);
+    try std.testing.expect(parseCidr("10.0.0.0/+8") == null);
+    try std.testing.expectEqual([4]u8{ 10, 0, 0, 1 }, parseIpv4("10.0.0.1").?);
+}
+
+test "fromEnv refuses signs and separators in numeric settings and falls back with a warning" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("T_PORT", "+9090");
+    try env.put("T_CACHE_SIZE_MB", "1_024");
+    try env.put("T_BIND", "10.0.0.5 ");
+    try env.put("T_WAL_BATCH_SIZE", "80800");
+
+    const config = ServerConfig.fromEnv("T_", &env);
+
+    try std.testing.expectEqual(@as(u16, 8080), config.port);
+    try std.testing.expectEqual(@as(u32, 256), config.cache_size_mb);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, config.bind_address);
+    try std.testing.expectEqual(@as(u32, 80800), config.wal_batch_size);
 }
