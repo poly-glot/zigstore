@@ -96,7 +96,10 @@ pub const WalWriter = struct {
         };
 
         const file, const direct_io = blk: {
-            if (want_direct_io) break :blk openWithDirect(io, path);
+            if (want_direct_io) break :blk openWithDirect(io, path) catch |err| {
+                scan_file.close(io);
+                return err;
+            };
             const buffered = openOrCreateFile(io, path) catch |err| {
                 scan_file.close(io);
                 return err;
@@ -526,7 +529,7 @@ pub const WalWriter = struct {
         self.lock.unlock(self.io);
     }
 
-    fn openWithDirect(io: Io, path: []const u8) struct { Io.File, bool } {
+    fn openWithDirect(io: Io, path: []const u8) !struct { Io.File, bool } {
         const flags: sys.OpenFlags = .{
             .ACCMODE = .RDWR,
             .CREAT = true,
@@ -535,7 +538,7 @@ pub const WalWriter = struct {
         };
         const direct_fd = sys.open(path, flags, 0o644) catch |err| {
             log.warn("WAL: O_DIRECT open failed ({}); using buffered I/O", .{err});
-            const fallback = openOrCreateFile(io, path) catch unreachable;
+            const fallback = try openOrCreateFile(io, path);
             return .{ fallback, false };
         };
         return .{ Io.File{ .handle = direct_fd, .flags = .{ .nonblocking = false } }, true };
@@ -1335,4 +1338,30 @@ test "append refuses a record larger than recovery accepts, before taking a sequ
     defer writer.deinit();
     try std.testing.expectError(error.RecordTooLarge, writer.append(test_op, oversized));
     try std.testing.expectEqual(@as(u64, 1), try writer.append(test_op, "after"));
+}
+
+test "init returns an error when no descriptor is left for the direct-I/O reopen" {
+    // Goal: running out of file descriptors while opening the WAL is an operating error, so it
+    // must come back as an error, not reach unreachable. Method: cap RLIMIT_NOFILE so the scan
+    // descriptor is the last one available, then open the WAL with direct I/O.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    const linux = std.os.linux;
+    const probe: sys.fd_t = @intCast(linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0));
+    _ = linux.close(probe);
+    const limits = try std.posix.getrlimit(.NOFILE);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(probe + 1), .max = limits.max });
+    const result = WalWriter.init(std.testing.io, std.testing.allocator, dir, 32, 0, true);
+    std.posix.setrlimit(.NOFILE, limits) catch {};
+
+    if (result) |opened| {
+        var writer = opened;
+        writer.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.ProcessFdQuotaExceeded, err);
+    }
 }
