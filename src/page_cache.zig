@@ -422,19 +422,16 @@ pub const PageCache = struct {
         }
 
         const pg: *const page.Page = @ptrCast(@alignCast(buf));
-        if (pg.header.checksum == 0) {
-            // A stamped checksum is never 0 (`computeChecksum` maps 0 to all ones), so a 0 is
-            // only legitimate on a page allocated and never checkpointed, which is all zeros.
-            if (std.mem.allEqual(u8, buf, 0)) return;
-            log.warn("Page {d} has no checksum but is not empty — data corruption detected", .{page_id});
-            return CacheError.DiskError;
-        }
-        if (!page.verifyChecksum(pg)) {
+        // A checksum of 0 marks a page written before checksums were stamped on every write:
+        // real stores carry such pages (an empty index root created at init and never touched
+        // since), so it cannot be refused. It skips the CRC only; the structural check below
+        // still applies, and the next write of the page stamps it.
+        if (pg.header.checksum != 0 and !page.verifyChecksum(pg)) {
             log.err("Checksum mismatch for page {d} — data corruption detected", .{page_id});
             return CacheError.DiskError;
         }
         if (!page.isStructurallyValid(pg)) {
-            log.warn("Page {d} has a valid checksum but an impossible layout — data corruption detected", .{page_id});
+            log.warn("Page {d} has an impossible layout — data corruption detected", .{page_id});
             return CacheError.DiskError;
         }
     }
@@ -837,16 +834,18 @@ fn leaveIntact(pg: *page.Page) void {
     _ = pg;
 }
 
-test "a page read from disk with an impossible layout or a missing checksum is refused" {
-    // Goal: no page from disk reaches the tree code unless its checksum verifies and its slots
-    // stay inside the body. Method: write a leaf with one field corrupted (stamped with a valid
-    // CRC, or with checksum 0) and fetch it through the cache.
-    const Case = struct { mutate: *const fn (*page.Page) void, stamp: bool };
+test "a page read from disk with an impossible layout is refused, checksum or not" {
+    // Goal: no page from disk reaches the tree code unless its slots stay inside the body and,
+    // when it carries a checksum, the checksum verifies; an intact page written before checksums
+    // were stamped (checksum 0, as real stores hold) must still load. Method: write a leaf with
+    // one field corrupted or none, stamped with a valid CRC or with checksum 0, and fetch it.
+    const Case = struct { mutate: *const fn (*page.Page) void, stamp: bool, readable: bool };
     const cases = [_]Case{
-        .{ .mutate = badValueOffset, .stamp = true },
-        .{ .mutate = hugeKeyCount, .stamp = true },
-        .{ .mutate = badKeyLen, .stamp = false },
-        .{ .mutate = leaveIntact, .stamp = false },
+        .{ .mutate = badValueOffset, .stamp = true, .readable = false },
+        .{ .mutate = hugeKeyCount, .stamp = true, .readable = false },
+        .{ .mutate = badKeyLen, .stamp = false, .readable = false },
+        .{ .mutate = leaveIntact, .stamp = false, .readable = true },
+        .{ .mutate = leaveIntact, .stamp = true, .readable = true },
     };
     for (cases) |case| {
         var tmp = std.testing.tmpDir(.{});
@@ -857,16 +856,11 @@ test "a page read from disk with an impossible layout or a missing checksum is r
 
         var cache = try PageCache.init(std.testing.io, std.testing.allocator, file, NUM_SHARDS);
         defer cache.deinit();
-        try std.testing.expectError(CacheError.DiskError, cache.getPage(1));
+        if (case.readable) {
+            _ = try cache.getPage(1);
+            cache.unpinPage(1);
+        } else {
+            try std.testing.expectError(CacheError.DiskError, cache.getPage(1));
+        }
     }
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "store.dat", .{ .read = true });
-    defer file.close(std.testing.io);
-    try writeCorruptLeaf(file, leaveIntact, true);
-    var cache = try PageCache.init(std.testing.io, std.testing.allocator, file, NUM_SHARDS);
-    defer cache.deinit();
-    _ = try cache.getPage(1);
-    cache.unpinPage(1);
 }
