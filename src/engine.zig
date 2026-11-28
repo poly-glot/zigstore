@@ -1792,10 +1792,16 @@ test "a pressure flush waits for the WAL and writes no page whose record is not 
 
 test "cache sizes of 4096 MB and more are computed without overflow, and absurd ones refused" {
     // Goal: an operator's cache size must yield a page count or an error, never a panic.
-    // Method: compute the page count at and above the old u32 overflow point and at the maximum.
+    // Method: compute the page count at and above the old u32 overflow point and at the maximum,
+    // then open a store with the maximum so the check is proven on the path `init` takes.
     try std.testing.expectEqual(@as(u32, 262_144), try cachePageCount(4096));
     try std.testing.expectEqual(@as(u32, 1_048_576), try cachePageCount(16 * 1024));
     try std.testing.expectError(error.CacheSizeTooLarge, cachePageCount(std.math.maxInt(u32)));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const too_large = openTestStoreSized(std.testing.allocator, &tmp, std.math.maxInt(u32));
+    try std.testing.expectError(error.CacheSizeTooLarge, too_large);
 }
 
 fn mappedBytes() !u64 {
