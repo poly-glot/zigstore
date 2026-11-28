@@ -54,11 +54,14 @@ pub fn truncate(self: *BPlusTree, allocator: std.mem.Allocator) !void {
     self.cached_rightmost_leaf = INVALID_PAGE;
     self.cached_rightmost_path = .{};
 
-    if (old_root != INVALID_PAGE) try freeSubtree(self, allocator, old_root);
+    if (old_root != INVALID_PAGE) try freeSubtree(self, allocator, old_root, 0);
 }
 
-pub fn freeSubtree(self: *BPlusTree, allocator: std.mem.Allocator, page_id: PageId) !void {
+pub fn freeSubtree(self: *BPlusTree, allocator: std.mem.Allocator, page_id: PageId, depth: u32) !void {
     if (page_id == INVALID_PAGE) return;
+    // Deeper than any real tree means a child pointer leads back up: stop instead of recursing
+    // until the stack runs out.
+    if (depth >= btree.MAX_DEPTH) return btree.BTreeError.Corrupted;
 
     const pg = try self.cache.getPage(page_id);
     const internal = isInternal(pg);
@@ -79,7 +82,7 @@ pub fn freeSubtree(self: *BPlusTree, allocator: std.mem.Allocator, page_id: Page
     self.cache.unpinPage(page_id);
 
     if (internal) {
-        for (children.items) |c| try freeSubtree(self, allocator, c);
+        for (children.items) |c| try freeSubtree(self, allocator, c, depth + 1);
     }
     try self.free_list.freePage(page_id);
 }
@@ -87,6 +90,10 @@ pub fn freeSubtree(self: *BPlusTree, allocator: std.mem.Allocator, page_id: Page
 pub fn rangeScan(self: *BPlusTree, start_key: []const u8, end_key: ?[]const u8) !RangeScanIterator {
     self.lock.lockSharedUncancelable(self.io);
     errdefer self.lock.unlockShared(self.io);
+
+    self.cache.alloc_lock.lockUncancelable(self.io);
+    const hops_max: u64 = self.cache.page_count;
+    self.cache.alloc_lock.unlock(self.io);
 
     if (self.root_page == INVALID_PAGE) {
         return RangeScanIterator{
@@ -96,6 +103,7 @@ pub fn rangeScan(self: *BPlusTree, start_key: []const u8, end_key: ?[]const u8) 
             .current_slot = 0,
             .end_key = end_key,
             .lock = &self.lock,
+            .hops_max = hops_max,
         };
     }
 
@@ -123,6 +131,7 @@ pub fn rangeScan(self: *BPlusTree, start_key: []const u8, end_key: ?[]const u8) 
         .current_slot = start_slot,
         .end_key = end_key,
         .lock = &self.lock,
+        .hops_max = hops_max,
     };
 }
 
@@ -186,4 +195,52 @@ test "a truncate that fails part way leaves an empty tree, never a root over fre
     }
     try std.testing.expectEqual(@as(u64, 0), try countRows(&tree));
     try std.testing.expectEqual(@as(u64, 20_000), try countRows(&other));
+}
+
+fn openSiblingCycleTree(tmp: *std.testing.TmpDir, cache: *page_cache.PageCache, fl: *freelist.FreeList, tree: *BPlusTree) !std.Io.File {
+    const file = try createTestFile(tmp, "tree.db");
+    errdefer file.close(std.testing.io);
+    try file.setLength(std.testing.io, page.PAGE_SIZE);
+    cache.* = try page_cache.PageCache.init(std.testing.io, std.testing.allocator, file, 1024);
+    errdefer cache.deinit();
+    fl.* = freelist.FreeList.init(std.testing.io, cache, INVALID_PAGE);
+    tree.* = BPlusTree.init(std.testing.io, cache, fl, INVALID_PAGE);
+    var key: [8]u8 = undefined;
+    for (0..2000) |i| {
+        std.mem.writeInt(u64, &key, i, .big);
+        try tree.insert(&key, &key);
+    }
+    const first = try tree.findLeaf("");
+    const second = blk: {
+        const pg = try cache.getPage(first);
+        defer cache.unpinPage(first);
+        break :blk pg.header.right_sibling;
+    };
+    const pg = try cache.getPageMut(second);
+    defer cache.unpinPage(second);
+    pg.header.right_sibling = first;
+    return file;
+}
+
+test "a range scan over a leaf sibling cycle ends with Corrupted" {
+    // Goal: a scan must end on a looping leaf chain instead of holding the shared lock forever.
+    // Method: point the second leaf back at the first and scan from the start.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: page_cache.PageCache = undefined;
+    var fl: freelist.FreeList = undefined;
+    var tree: BPlusTree = undefined;
+    const file = try openSiblingCycleTree(&tmp, &cache, &fl, &tree);
+    defer file.close(std.testing.io);
+    defer cache.deinit();
+
+    var iterator = try tree.rangeScan("", null);
+    defer iterator.deinit();
+    var rows: u64 = 0;
+    const result = while (rows < 1_000_000) : (rows += 1) {
+        if (iterator.next()) |row| {
+            if (row == null) break error.ScanEnded;
+        } else |err| break err;
+    } else error.ScanNeverEnded;
+    try std.testing.expect(result == error.Corrupted);
 }

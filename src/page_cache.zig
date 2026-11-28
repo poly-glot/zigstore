@@ -422,8 +422,19 @@ pub const PageCache = struct {
         }
 
         const pg: *const page.Page = @ptrCast(@alignCast(buf));
-        if (pg.header.checksum != 0 and !page.verifyChecksum(pg)) {
+        if (pg.header.checksum == 0) {
+            // A stamped checksum is never 0 (`computeChecksum` maps 0 to all ones), so a 0 is
+            // only legitimate on a page allocated and never checkpointed, which is all zeros.
+            if (std.mem.allEqual(u8, buf, 0)) return;
+            log.warn("Page {d} has no checksum but is not empty — data corruption detected", .{page_id});
+            return CacheError.DiskError;
+        }
+        if (!page.verifyChecksum(pg)) {
             log.err("Checksum mismatch for page {d} — data corruption detected", .{page_id});
+            return CacheError.DiskError;
+        }
+        if (!page.isStructurallyValid(pg)) {
+            log.warn("Page {d} has a valid checksum but an impossible layout — data corruption detected", .{page_id});
             return CacheError.DiskError;
         }
     }
@@ -796,4 +807,66 @@ test "init frees every partial allocation when an allocation fails midway" {
         break;
     }
     try std.testing.expect(saw_failure);
+}
+
+fn writeCorruptLeaf(file: Io.File, mutate: *const fn (*page.Page) void, stamp: bool) !void {
+    var pg: page.Page = undefined;
+    page.initLeaf(&pg, 1);
+    try page.insertEntry(&pg, "alpha", "1", 0);
+    try page.insertEntry(&pg, "beta", "2", 1);
+    mutate(&pg);
+    pg.header.checksum = if (stamp) page.computeChecksum(&pg) else 0;
+    const zero: page.Page = std.mem.zeroes(page.Page);
+    try file.writePositionalAll(std.testing.io, std.mem.asBytes(&zero), 0);
+    try file.writePositionalAll(std.testing.io, std.mem.asBytes(&pg), page.PAGE_SIZE);
+}
+
+fn badValueOffset(pg: *page.Page) void {
+    page.getSlotsMut(pg)[0].value_offset = 0xFFFF_0000;
+}
+
+fn badKeyLen(pg: *page.Page) void {
+    page.getSlotsMut(pg)[1].key_len = 60000;
+}
+
+fn hugeKeyCount(pg: *page.Page) void {
+    pg.header.key_count = 0x0FFF_FFFF;
+}
+
+fn leaveIntact(pg: *page.Page) void {
+    _ = pg;
+}
+
+test "a page read from disk with an impossible layout or a missing checksum is refused" {
+    // Goal: no page from disk reaches the tree code unless its checksum verifies and its slots
+    // stay inside the body. Method: write a leaf with one field corrupted (stamped with a valid
+    // CRC, or with checksum 0) and fetch it through the cache.
+    const Case = struct { mutate: *const fn (*page.Page) void, stamp: bool };
+    const cases = [_]Case{
+        .{ .mutate = badValueOffset, .stamp = true },
+        .{ .mutate = hugeKeyCount, .stamp = true },
+        .{ .mutate = badKeyLen, .stamp = false },
+        .{ .mutate = leaveIntact, .stamp = false },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const file = try tmp.dir.createFile(std.testing.io, "store.dat", .{ .read = true });
+        defer file.close(std.testing.io);
+        try writeCorruptLeaf(file, case.mutate, case.stamp);
+
+        var cache = try PageCache.init(std.testing.io, std.testing.allocator, file, NUM_SHARDS);
+        defer cache.deinit();
+        try std.testing.expectError(CacheError.DiskError, cache.getPage(1));
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "store.dat", .{ .read = true });
+    defer file.close(std.testing.io);
+    try writeCorruptLeaf(file, leaveIntact, true);
+    var cache = try PageCache.init(std.testing.io, std.testing.allocator, file, NUM_SHARDS);
+    defer cache.deinit();
+    _ = try cache.getPage(1);
+    cache.unpinPage(1);
 }

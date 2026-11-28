@@ -48,7 +48,7 @@ pub fn findLeaf(self: *BPlusTree, key: []const u8) !PageId {
     var current = self.root_page;
     if (current == 0) return BTreeError.Corrupted;
 
-    while (true) {
+    for (0..btree.MAX_DEPTH) |_| {
         const pg = try self.cache.getPage(current);
 
         if (isLeaf(pg)) {
@@ -81,13 +81,15 @@ pub fn findLeaf(self: *BPlusTree, key: []const u8) !PageId {
         if (child == INVALID_PAGE or child == 0) return BTreeError.Corrupted;
         current = child;
     }
+    // A descent longer than any real tree has followed a child pointer back up the tree.
+    return BTreeError.Corrupted;
 }
 
 pub fn findLeafWithPath(self: *BPlusTree, key: []const u8) !LeafWithPath {
     var current = self.root_page;
     var path = PathStack{};
 
-    while (true) {
+    for (0..btree.MAX_DEPTH) |_| {
         const pg = try self.cache.getPage(current);
 
         if (isLeaf(pg)) {
@@ -145,6 +147,7 @@ pub fn findLeafWithPath(self: *BPlusTree, key: []const u8) !LeafWithPath {
         if (child == INVALID_PAGE) return BTreeError.Corrupted;
         current = child;
     }
+    return BTreeError.Corrupted;
 }
 
 pub fn findInsertPos(_: *BPlusTree, pg: *const Page, key: []const u8) u32 {
@@ -229,4 +232,48 @@ test "range scan" {
     }
 
     try std.testing.expectEqual(@as(usize, 2), n);
+}
+
+fn buildTestTree(tmp: *std.testing.TmpDir, cache: *page_cache.PageCache, fl: *freelist.FreeList, tree: *BPlusTree) !std.Io.File {
+    const file = try tmp.dir.createFile(std.testing.io, "tree.db", .{ .read = true });
+    errdefer file.close(std.testing.io);
+    try file.setLength(std.testing.io, page.PAGE_SIZE);
+    cache.* = try page_cache.PageCache.init(std.testing.io, std.testing.allocator, file, 1024);
+    errdefer cache.deinit();
+    fl.* = freelist.FreeList.init(std.testing.io, cache, INVALID_PAGE);
+    tree.* = BPlusTree.init(std.testing.io, cache, fl, INVALID_PAGE);
+    var key: [8]u8 = undefined;
+    for (0..2000) |i| {
+        std.mem.writeInt(u64, &key, i, .big);
+        try tree.insert(&key, &key);
+    }
+    return file;
+}
+
+test "a descent through an internal page that points back at itself returns Corrupted" {
+    // Goal: search and insert must end on a child cycle instead of spinning under the tree lock.
+    // Method: make the root's rightmost child pointer refer to the root, then search and insert
+    // a key that routes through that pointer.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: page_cache.PageCache = undefined;
+    var fl: freelist.FreeList = undefined;
+    var tree: BPlusTree = undefined;
+    const file = try buildTestTree(&tmp, &cache, &fl, &tree);
+    defer file.close(std.testing.io);
+    defer cache.deinit();
+
+    const root = tree.root_page;
+    {
+        const pg = try cache.getPageMut(root);
+        defer cache.unpinPage(root);
+        pg.header.right_sibling = root;
+    }
+    var key: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key, 1999, .big);
+    var value_buffer: [64]u8 = undefined;
+    try std.testing.expectError(error.Corrupted, tree.search(&key, &value_buffer));
+    tree.cached_rightmost_leaf = INVALID_PAGE;
+    std.mem.writeInt(u64, &key, 5000, .big);
+    try std.testing.expectError(error.Corrupted, tree.insert(&key, "v"));
 }

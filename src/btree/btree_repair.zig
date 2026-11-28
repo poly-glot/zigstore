@@ -46,7 +46,14 @@ pub fn repairFromLeafChain(self: *BPlusTree, allocator: std.mem.Allocator) !Repa
     const file_page_count = self.cache.page_count;
 
     var cur = leftmost_leaf;
+    var walked: u64 = 0;
     while (cur != INVALID_PAGE) {
+        // More leaves than pages in the file means the sibling chain loops back on itself.
+        walked += 1;
+        if (walked > file_page_count) {
+            entries.deinit(allocator);
+            return btree.BTreeError.Corrupted;
+        }
         if (cur >= file_page_count) {
             std.log.scoped(.btree).warn(
                 "repair: stopping leaf walk — sibling pid {d} >= page_count {d}",
@@ -261,4 +268,41 @@ test "repairFromLeafChain rebuilds navigation over an artificially broken tree" 
 
     const stats2 = try tree.repairFromLeafChain(std.testing.allocator);
     try std.testing.expect(!stats2.repaired);
+}
+
+test "repairFromLeafChain refuses a leaf chain that loops" {
+    // Goal: the repair tool must end with Corrupted on a sibling cycle instead of looping and
+    // growing memory without limit. Method: break the navigation like the test above, point the
+    // second leaf back at the first, and repair.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "tree.db", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.setLength(std.testing.io, page.PAGE_SIZE);
+    var cache = try page_cache.PageCache.init(std.testing.io, std.testing.allocator, file, 1024);
+    defer cache.deinit();
+    var fl = freelist.FreeList.init(std.testing.io, &cache, INVALID_PAGE);
+    var tree = BPlusTree.init(std.testing.io, &cache, &fl, INVALID_PAGE);
+
+    var key: [8]u8 = undefined;
+    for (0..2000) |i| {
+        std.mem.writeInt(u64, &key, i, .big);
+        try tree.insert(&key, &key);
+    }
+    const first = try tree.findLeaf("");
+    const second = blk: {
+        const pg = try cache.getPage(first);
+        defer cache.unpinPage(first);
+        break :blk pg.header.right_sibling;
+    };
+    {
+        const pg = try cache.getPageMut(second);
+        defer cache.unpinPage(second);
+        pg.header.right_sibling = first;
+    }
+    tree.root_page = first;
+    tree.cached_rightmost_leaf = INVALID_PAGE;
+    tree.cached_rightmost_path = .{};
+
+    try std.testing.expectError(error.Corrupted, tree.repairFromLeafChain(std.testing.allocator));
 }
