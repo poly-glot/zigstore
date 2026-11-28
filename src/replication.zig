@@ -1055,11 +1055,15 @@ pub const BaseBackupInfo = struct {
 
 /// Bootstrap (or re-bootstrap, after `needs_rebootstrap`) a replica's data directory from
 /// the leader's base backup: connects to the leader's replication port, requests a
-/// page-consistent copy, removes any stale `wal.bin`, writes `store.dat` and then
-/// `snapshot.meta` into `data_dir`, and returns the backup's WAL sequence. Call it with no
+/// page-consistent copy, and downloads it beside the existing files as `store.dat.part`
+/// and `snapshot.meta.part`. Only once both are complete, checksummed and synced does it
+/// remove any stale `wal.bin`, rename `store.dat` and then `snapshot.meta` into place and
+/// sync `data_dir`; a failed transfer leaves the replica's existing files untouched. Returns
+/// the backup's WAL sequence. Call it with no
 /// store open on `data_dir`; opening the store afterwards resumes the WAL sequence from the
 /// snapshot metadata, so a `Receiver.start` continues streaming exactly past the base.
 pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig, data_dir: []const u8) !BaseBackupInfo {
+    _ = allocator;
     const name = try buildReplicaName(cfg.replica_name);
 
     const address: Io.net.IpAddress = .{ .ip4 = .{ .bytes = cfg.leader_address, .port = cfg.leader_port } };
@@ -1092,28 +1096,27 @@ pub fn fetchBaseBackup(io: Io, allocator: std.mem.Allocator, cfg: ReceiverConfig
     const meta = std.mem.bytesToValue(snapshot.SnapshotHeader, meta_buf[0..@sizeOf(snapshot.SnapshotHeader)]);
     if (meta.magic != snapshot.SNAP_MAGIC) return error.BadFrame;
 
-    try Io.Dir.cwd().createDirPath(io, data_dir);
+    var dir = try Io.Dir.cwd().createDirPathOpen(io, data_dir, .{ .open_options = .{ .iterate = true } });
+    defer dir.close(io);
 
-    const wal_path = try Io.Dir.path.join(allocator, &.{ data_dir, "wal.bin" });
-    defer allocator.free(wal_path);
-    Io.Dir.cwd().deleteFile(io, wal_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
-    };
+    errdefer dir.deleteFile(io, "store.dat.part") catch {};
+    try receiveFile(io, fd, dir, "store.dat.part", try readLen(fd));
 
-    const data_len = try readLen(fd);
-    const store_path = try Io.Dir.path.join(allocator, &.{ data_dir, "store.dat" });
-    defer allocator.free(store_path);
-    try receiveFile(io, fd, store_path, data_len);
-
-    const meta_path = try Io.Dir.path.join(allocator, &.{ data_dir, "snapshot.meta" });
-    defer allocator.free(meta_path);
+    errdefer dir.deleteFile(io, "snapshot.meta.part") catch {};
     {
-        const meta_file = try Io.Dir.cwd().createFile(io, meta_path, .{ .truncate = true });
+        const meta_file = try dir.createFile(io, "snapshot.meta.part", .{ .truncate = true });
         defer meta_file.close(io);
         try meta_file.writePositionalAll(io, meta_buf[0..meta_len], 0);
         try meta_file.sync(io);
     }
+
+    dir.deleteFile(io, "wal.bin") catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    try Io.Dir.rename(dir, "store.dat.part", dir, "store.dat", io);
+    try Io.Dir.rename(dir, "snapshot.meta.part", dir, "snapshot.meta", io);
+    try sys.fsync(dir.handle);
 
     return .{ .wal_sequence = meta.wal_sequence };
 }
@@ -1184,8 +1187,8 @@ fn sendFile(io: Io, fd: sys.fd_t, path: []const u8) !void {
     try writeCrc(fd, crc.final());
 }
 
-fn receiveFile(io: Io, fd: sys.fd_t, path: []const u8, len: u64) !void {
-    const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+fn receiveFile(io: Io, fd: sys.fd_t, dir: Io.Dir, name: []const u8, len: u64) !void {
+    const file = try dir.createFile(io, name, .{ .truncate = true });
     defer file.close(io);
 
     var crc = std.hash.crc.Crc32.init();
@@ -2045,4 +2048,77 @@ test "an ack beyond the leader's durable LSN drops the follower and never reache
 
     try std.testing.expectEqual(@as(usize, 0), hub.status(&follower_stats).follower_count);
     try std.testing.expect(leader.syncGate().current() <= leader.wal_writer.?.durableBoundary().sequence);
+}
+
+const TruncatingLeader = struct {
+    listen_fd: sys.fd_t,
+    meta: [@sizeOf(snapshot.SnapshotHeader)]u8,
+
+    fn serveHalfABackup(self: *TruncatingLeader) void {
+        const fd = sys.accept4(self.listen_fd, null, null, sys.SOCK.CLOEXEC) catch return;
+        defer sys.close(fd);
+        var req: [@sizeOf(HandshakeRequest)]u8 = undefined;
+        readFull(fd, &req) catch return;
+        Hub.respond(fd, .accepted, 7);
+        writeLen(fd, self.meta.len) catch return;
+        writeFull(fd, &self.meta) catch return;
+        writeCrc(fd, std.hash.crc.Crc32.hash(&self.meta)) catch return;
+        writeLen(fd, 1 << 30) catch return;
+        const junk: [100 * 1024]u8 = @splat(0xAB);
+        writeFull(fd, &junk) catch return;
+    }
+};
+
+fn fileSizeIn(dir: []const u8, name: []const u8) !?u64 {
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name });
+    const file = Io.Dir.cwd().openFile(std.testing.io, path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(std.testing.io);
+    return (try file.stat(std.testing.io)).size;
+}
+
+test "a base backup that fails mid-transfer leaves the replica's existing store intact" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    {
+        const store = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+        defer store.deinit();
+        for (1..6) |i| try commitTestRecord(store, i, 1);
+    }
+    const store_size = try fileSizeIn(dir, "store.dat");
+    const wal_size = try fileSizeIn(dir, "wal.bin");
+
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+    defer server.deinit(std.testing.io);
+    var leader = TruncatingLeader{ .listen_fd = server.socket.handle, .meta = undefined };
+    const header = snapshot.SnapshotHeader{ .wal_sequence = 7, .timestamp = 0, .page_count = 1 };
+    @memcpy(&leader.meta, std.mem.asBytes(&header));
+    const thread = try std.Thread.spawn(.{}, TruncatingLeader.serveHalfABackup, .{&leader});
+
+    const cfg = ReceiverConfig{
+        .leader_address = .{ 127, 0, 0, 1 },
+        .leader_port = server.socket.address.getPort(),
+        .replica_name = "r",
+        .ack_timeout_ms = 1500,
+    };
+    const result = fetchBaseBackup(std.testing.io, allocator, cfg, dir);
+    thread.join();
+    try std.testing.expect(std.meta.isError(result));
+
+    try std.testing.expectEqual(store_size, try fileSizeIn(dir, "store.dat"));
+    try std.testing.expectEqual(wal_size, try fileSizeIn(dir, "wal.bin"));
+    try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
+
+    const reopened = try TestStore.init(std.testing.io, allocator, .{ .data_dir = dir, .cache_size_mb = 16 });
+    defer reopened.deinit();
+    var value_buf: [16]u8 = undefined;
+    try std.testing.expect(try reopened.tree("by_id").search(&codec.encodeU64(5), &value_buf) != null);
 }
