@@ -445,6 +445,10 @@ pub const EpollServer = struct {
                 return true;
             };
             if (n == 0) {
+                if (conn.response_len == 0 and conn.bytes_read >= self.handler.header_size) {
+                    self.handler.process_frames(self.ctx, conn);
+                }
+                if (conn.response_len > 0) break;
                 self.closeConnection(fd);
                 return true;
             }
@@ -1054,4 +1058,22 @@ test "the buffer pool per reactor does not grow with thread_count" {
     defer server.destroy();
 
     try std.testing.expectEqual(@as(u32, BUFFER_POOL_SIZE), server.buf_pool_size);
+}
+
+test "a client that half-closes after sending its request still gets the response" {
+    const server = try echoTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+    _ = try injectConnection(server, pair[0], .reading_request);
+
+    const requests: [2 * EchoHandler.frame_len]u8 = @splat('h');
+    try std.testing.expectEqual(requests.len, try sys.write(pair[1], &requests));
+    _ = std.os.linux.shutdown(pair[1], std.os.linux.SHUT.WR);
+
+    server.handleEvent(pair[0], sys.EPOLL.IN);
+    server.flushBinaryWrites();
+
+    try std.testing.expectEqual(requests.len, drainClient(pair[1]));
+    try std.testing.expect(!server.fd_to_slot.contains(pair[0]));
 }
