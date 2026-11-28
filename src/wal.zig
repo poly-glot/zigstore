@@ -127,10 +127,6 @@ pub const WalWriter = struct {
             try allocator.alignedAlloc(u8, .fromByteUnits(BLOCK_SIZE), 0);
         errdefer allocator.free(direct_buf);
 
-        if (!direct_io) {
-            log.warn("WAL: O_DIRECT not supported by filesystem at {s} — using buffered I/O", .{path});
-        }
-
         return WalWriter{
             .io = io,
             .file = file,
@@ -544,7 +540,7 @@ pub const WalWriter = struct {
             .DIRECT = true,
         };
         const direct_fd = sys.open(path, flags, 0o644) catch |err| {
-            log.warn("WAL: O_DIRECT open failed ({}); using buffered I/O", .{err});
+            log.warn("WAL: O_DIRECT open failed at {s} ({}); using buffered I/O", .{ path, err });
             const fallback = try openOrCreateFile(io, path);
             return .{ fallback, false };
         };
