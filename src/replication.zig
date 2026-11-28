@@ -1058,7 +1058,9 @@ pub const BaseBackupInfo = struct {
 /// page-consistent copy, and downloads it beside the existing files as `store.dat.part`
 /// and `snapshot.meta.part`. Only once both are complete, checksummed and synced does it
 /// remove any stale `wal.bin`, rename `store.dat` and then `snapshot.meta` into place and
-/// sync `data_dir`; a failed transfer leaves the replica's existing files untouched. Returns
+/// sync `data_dir`; a failed transfer leaves the replica's existing files untouched. The
+/// replica needs free space for its old store and the new one together; the announced length
+/// is reserved before streaming and a short disk returns `error.NoSpaceLeft`. Returns
 /// the backup's WAL sequence. Call it with no
 /// store open on `data_dir`; opening the store afterwards resumes the WAL sequence from the
 /// snapshot metadata, so a `Receiver.start` continues streaming exactly past the base.
@@ -1190,6 +1192,16 @@ fn sendFile(io: Io, fd: sys.fd_t, path: []const u8) !void {
 fn receiveFile(io: Io, fd: sys.fd_t, dir: Io.Dir, name: []const u8, len: u64) !void {
     const file = try dir.createFile(io, name, .{ .truncate = true });
     defer file.close(io);
+
+    // The copy lands beside the live store, so the replica needs room for both. Reserve the
+    // leader's announced length up front: a disk that cannot hold it fails here with
+    // NoSpaceLeft before any byte is streamed, and the space cannot vanish mid-transfer.
+    if (len > 0) {
+        sys.fallocate(file.handle, len) catch |err| switch (err) {
+            error.OperationNotSupported => {},
+            else => return err,
+        };
+    }
 
     var crc = std.hash.crc.Crc32.init();
     var chunk: [64 * 1024]u8 = undefined;
@@ -2053,6 +2065,7 @@ test "an ack beyond the leader's durable LSN drops the follower and never reache
 const TruncatingLeader = struct {
     listen_fd: sys.fd_t,
     meta: [@sizeOf(snapshot.SnapshotHeader)]u8,
+    store_len: u64 = 1 << 30,
 
     fn serveHalfABackup(self: *TruncatingLeader) void {
         const fd = sys.accept4(self.listen_fd, null, null, sys.SOCK.CLOEXEC) catch return;
@@ -2063,7 +2076,7 @@ const TruncatingLeader = struct {
         writeLen(fd, self.meta.len) catch return;
         writeFull(fd, &self.meta) catch return;
         writeCrc(fd, std.hash.crc.Crc32.hash(&self.meta)) catch return;
-        writeLen(fd, 1 << 30) catch return;
+        writeLen(fd, self.store_len) catch return;
         const junk: [100 * 1024]u8 = @splat(0xAB);
         writeFull(fd, &junk) catch return;
     }
@@ -2121,4 +2134,36 @@ test "a base backup that fails mid-transfer leaves the replica's existing store 
     defer reopened.deinit();
     var value_buf: [16]u8 = undefined;
     try std.testing.expect(try reopened.tree("by_id").search(&codec.encodeU64(5), &value_buf) != null);
+}
+
+test "a base backup larger than the replica's free space is refused before it streams" {
+    // Goal: a leader announcing a store the replica's disk cannot hold beside the live one
+    // must fail with NoSpaceLeft up front, not after streaming into a filling disk. Method: a
+    // fake leader announces 8 TiB, more than any test disk has free and below ext4's 16 TiB
+    // file limit; the fetch must return NoSpaceLeft and leave no .part file behind.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDirPath(allocator, &tmp);
+    defer allocator.free(dir);
+
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(std.testing.io, .{ .reuse_address = true });
+    defer server.deinit(std.testing.io);
+    var leader = TruncatingLeader{ .listen_fd = server.socket.handle, .meta = undefined, .store_len = 8 << 40 };
+    const header = snapshot.SnapshotHeader{ .wal_sequence = 7, .timestamp = 0, .page_count = 1 };
+    @memcpy(&leader.meta, std.mem.asBytes(&header));
+    const thread = try std.Thread.spawn(.{}, TruncatingLeader.serveHalfABackup, .{&leader});
+
+    const cfg = ReceiverConfig{
+        .leader_address = .{ 127, 0, 0, 1 },
+        .leader_port = server.socket.address.getPort(),
+        .replica_name = "r",
+        .ack_timeout_ms = 1500,
+    };
+    const result = fetchBaseBackup(std.testing.io, allocator, cfg, dir);
+    thread.join();
+
+    try std.testing.expectError(error.NoSpaceLeft, result);
+    try std.testing.expectEqual(@as(?u64, null), try fileSizeIn(dir, "store.dat.part"));
 }

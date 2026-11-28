@@ -83,9 +83,16 @@ makes the receiver's `expected = getSequence() + 1` continuity check sound.
 Bootstrapping a replica (or recovering one parked in `needs_rebootstrap`) is one call:
 `fetchBaseBackup` requests a base from the leader's replication port (same 48 B handshake
 frame with `BACKUP_MAGIC` instead of `HANDSHAKE_MAGIC` — additive; an old leader replies
-`rejected`), wipes any stale `wal.bin`, writes `store.dat` then `snapshot.meta`, and
-returns the snapshot's WAL sequence. Reopening the store resumes the LSN from that
+`rejected`), downloads `store.dat.part` and `snapshot.meta.part` beside the live files,
+and only once both are checksummed and synced wipes any stale `wal.bin`, renames them into
+place and returns the snapshot's WAL sequence. Reopening the store resumes the LSN from that
 metadata, so `Receiver.start` streams exactly past the base.
+
+Because the copy lands beside the live store, a re-bootstrap needs free space for the old
+`store.dat` and the leader's store together. The receiver reserves the leader's announced
+length with `fallocate` before streaming, so a disk that cannot hold both fails at once with
+`error.NoSpaceLeft` and the old store is untouched. To re-seed a replica that has room for
+only one copy, delete its `data_dir` first (the old leader re-join below does this anyway).
 
 Because pages mutate in place, an unlocked copy of `store.dat` could tear and WAL replay
 cannot repair a torn page image. `forceBaseBackup` therefore copies `store.dat` to
