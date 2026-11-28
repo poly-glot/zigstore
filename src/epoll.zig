@@ -10,6 +10,8 @@ const log = std.log.scoped(.epoll);
 
 pub const MAX_CONNECTIONS = 4096;
 const MAX_EVENTS = 64;
+const MAX_ACCEPTS_PER_EVENT = 64;
+const MAX_RESPONSES_PER_WAKEUP = 16;
 const PARKED_POLL_MS: i32 = 25;
 
 pub const BUFFER_POOL_SIZE: u16 = 256;
@@ -263,7 +265,7 @@ pub const EpollServer = struct {
     }
 
     fn acceptConnection(self: *Self) void {
-        while (true) {
+        for (0..MAX_ACCEPTS_PER_EVENT) |_| {
             var peer_addr: sys.sockaddr = undefined;
             var addr_len: sys.socklen_t = @sizeOf(sys.sockaddr);
             const client_fd = sys.accept4(self.listen_fd, &peer_addr, &addr_len, @as(u32, sys.SOCK.NONBLOCK | sys.SOCK.CLOEXEC)) catch |err| {
@@ -458,7 +460,7 @@ pub const EpollServer = struct {
     }
 
     fn finishBinaryWrite(self: *Self, fd: sys.fd_t, conn: *connection.Connection) void {
-        while (true) {
+        for (0..MAX_RESPONSES_PER_WAKEUP) |_| {
             var done = false;
             while (!done) {
                 done = conn.writeChunk() catch {
@@ -500,6 +502,7 @@ pub const EpollServer = struct {
             }
             return;
         }
+        self.armForWrite(conn);
     }
 
     fn closeConnection(self: *Self, fd: sys.fd_t) void {
@@ -756,6 +759,10 @@ fn connectLoopback(port: u16) !sys.fd_t {
     return fd;
 }
 
+fn acceptPending(server: *EpollServer, connections: usize) void {
+    for (0..connections) |_| server.acceptConnection();
+}
+
 test "a connection refused for an exhausted buffer pool gives its slot back" {
     const server = try plainTestServer();
     defer server.destroy();
@@ -769,7 +776,7 @@ test "a connection refused for an exhausted buffer pool gives its slot back" {
         clients[opened] = try connectLoopback(port);
         opened += 1;
     }
-    server.acceptConnection();
+    acceptPending(server, opened);
     try std.testing.expectEqual(@as(u32, 0), server.free_count);
     const slots_with_pool_full = server.free_slot_count;
 
@@ -777,7 +784,7 @@ test "a connection refused for an exhausted buffer pool gives its slot back" {
         clients[opened] = try connectLoopback(port);
         opened += 1;
     }
-    server.acceptConnection();
+    acceptPending(server, 100);
 
     try std.testing.expectEqual(slots_with_pool_full, server.free_slot_count);
     try std.testing.expectEqual(@as(u32, 0), server.free_count);
@@ -866,7 +873,7 @@ test "a full buffer pool evicts the longest-idle connection to admit a newcomer"
         clients[opened] = try connectLoopback(port);
         opened += 1;
     }
-    server.acceptConnection();
+    acceptPending(server, opened);
     try std.testing.expectEqual(@as(u32, 0), server.free_count);
 
     const now = sys.timestamp();
@@ -888,4 +895,91 @@ test "a full buffer pool evicts the longest-idle connection to admit a newcomer"
     try std.testing.expect(!server.fd_to_slot.contains(longest_idle_fd) or server.findConnection(longest_idle_fd).?.last_activity != now - 20);
     try std.testing.expectEqual(@as(u32, 0), server.free_count);
     try std.testing.expectEqual(server.buf_pool_size, server.fd_to_slot.count());
+}
+
+const EchoHandler = struct {
+    const frame_len = 8;
+
+    fn processFrames(_: *anyopaque, conn: *connection.Connection) void {
+        const bp = conn.buf.?;
+        if (conn.bytes_read < frame_len) return;
+        @memcpy(bp.response_buf[0..frame_len], bp.request_buf[0..frame_len]);
+        conn.response_len = frame_len;
+        std.mem.copyForwards(u8, bp.request_buf[0 .. conn.bytes_read - frame_len], bp.request_buf[frame_len..conn.bytes_read]);
+        conn.bytes_read -= frame_len;
+    }
+};
+
+fn echoTestServer() !*EpollServer {
+    return parkTestServer(.{
+        .process_frames = EchoHandler.processFrames,
+        .header_size = EchoHandler.frame_len,
+    });
+}
+
+fn drainClient(fd: sys.fd_t) usize {
+    var total: usize = 0;
+    var buf: [4096]u8 = undefined;
+    for (0..1024) |_| {
+        const n = sys.read(fd, &buf) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    return total;
+}
+
+test "a pipelining client is served a bounded number of responses per wakeup, then resumed" {
+    const server = try echoTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+    _ = try injectConnection(server, pair[0], .reading_request);
+
+    const pipelined = 200;
+    const requests: [pipelined * EchoHandler.frame_len]u8 = @splat('r');
+    try std.testing.expectEqual(requests.len, try sys.write(pair[1], &requests));
+
+    server.handleEvent(pair[0], sys.EPOLL.IN);
+    server.flushBinaryWrites();
+    const first_wakeup = drainClient(pair[1]);
+    try std.testing.expect(first_wakeup > 0);
+    try std.testing.expect(first_wakeup <= 32 * EchoHandler.frame_len);
+
+    var delivered = first_wakeup;
+    var events: [MAX_EVENTS]sys.epoll_event = undefined;
+    for (0..pipelined) |_| {
+        if (delivered == requests.len) break;
+        const n = try sys.epollWait(server.epoll_fd, &events, 0);
+        try std.testing.expectEqual(@as(usize, 1), n);
+        try std.testing.expect(events[0].events & sys.EPOLL.OUT != 0);
+        server.handleEvent(events[0].data.fd, events[0].events);
+        delivered += drainClient(pair[1]);
+    }
+    try std.testing.expectEqual(requests.len, delivered);
+}
+
+test "one readiness event on the listen socket accepts a bounded number of connections" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    const pending = 100;
+    var clients: [pending]sys.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |fd| sys.close(fd);
+    for (0..pending) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+
+    server.acceptConnection();
+    const first_event = server.buf_pool_size - server.free_count;
+    try std.testing.expect(first_event > 0);
+    try std.testing.expect(first_event < pending);
+
+    for (0..pending) |_| {
+        if (server.buf_pool_size - server.free_count == pending) break;
+        server.acceptConnection();
+    }
+    try std.testing.expectEqual(@as(u32, pending), server.buf_pool_size - server.free_count);
 }
