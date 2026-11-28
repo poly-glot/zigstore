@@ -654,6 +654,9 @@ pub const WalWriter = struct {
         var seq = last_seq;
         var pos = std.mem.alignForward(u64, bad_pos + 1, BLOCK_SIZE);
 
+        // Zero blocks are skipped too, not taken as the end: a lost run of blocks reads as zeros
+        // just like the fallocated tail. Probing to the end of the file is one header read per
+        // block, about 16k reads for the 64 MiB preallocation.
         while (pos + HEADER_SIZE <= file_size and count <= limit) {
             switch (try readRecord(fd, pos, file_size, seq, data_buf, allocator)) {
                 .valid => |record| {
@@ -661,8 +664,7 @@ pub const WalWriter = struct {
                     seq = record.sequence;
                     pos = record.end;
                 },
-                .preallocated => break,
-                .padding, .invalid => pos = std.mem.alignForward(u64, pos + 1, BLOCK_SIZE),
+                .preallocated, .padding, .invalid => pos = std.mem.alignForward(u64, pos + 1, BLOCK_SIZE),
             }
         }
 
@@ -1305,25 +1307,29 @@ test "the flusher writes nothing once a flush has failed" {
 }
 
 test "a zeroed record header followed by more than a batch of valid records refuses recovery" {
-    // Goal: a lost block that reads as zeros must not silently truncate acknowledged records
-    // written after it. Method: zero the first header, put six valid records in the next block,
-    // and open with a batch size of four.
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(dir);
+    // Goal: a lost run of blocks that reads as zeros must not silently truncate acknowledged
+    // records written after it, however many blocks it spans. Method: zero the first header,
+    // leave one or three blocks of zeros, put six valid records after them, and open with a
+    // batch size of four.
+    for ([_]u64{ 1, 3 }) |gap_blocks| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir);
 
-    {
-        const file = try tmp.dir.createFile(std.testing.io, "wal.bin", .{ .read = true });
-        defer file.close(std.testing.io);
-        const zeros: [HEADER_SIZE]u8 = @splat(0);
-        try file.writePositionalAll(std.testing.io, &zeros, 0);
-        var offset: u64 = BLOCK_SIZE;
-        var sequence: u64 = 1;
-        while (sequence <= 6) : (sequence += 1) offset = try writeValidRecord(file, offset, sequence, "acked");
+        {
+            const file = try tmp.dir.createFile(std.testing.io, "wal.bin", .{ .read = true });
+            defer file.close(std.testing.io);
+            const zeros: [BLOCK_SIZE]u8 = @splat(0);
+            var block: u64 = 0;
+            while (block < gap_blocks) : (block += 1) try file.writePositionalAll(std.testing.io, &zeros, block * BLOCK_SIZE);
+            var offset: u64 = gap_blocks * BLOCK_SIZE;
+            var sequence: u64 = 1;
+            while (sequence <= 6) : (sequence += 1) offset = try writeValidRecord(file, offset, sequence, "acked");
+        }
+
+        try std.testing.expectError(error.WalCorrupt, WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false));
     }
-
-    try std.testing.expectError(error.WalCorrupt, WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false));
 }
 
 test "append refuses a record larger than recovery accepts, before taking a sequence" {
