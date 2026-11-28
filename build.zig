@@ -66,6 +66,15 @@ pub fn build(b: *std.Build) void {
         .root_module = bench_mod,
     });
 
+    const bench_test_mod = b.createModule(.{
+        .root_source_file = b.path("bench/write_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_test_mod.addImport("zigstore", zigstore);
+    const run_bench_tests = b.addRunArtifact(b.addTest(.{ .root_module = bench_test_mod }));
+    test_step.dependOn(&run_bench_tests.step);
+
     const run_bench = b.addRunArtifact(bench);
     if (b.args) |args| run_bench.addArgs(args);
     const bench_step = b.step("bench", "Run the multi-sharded write benchmark (ReleaseFast)");

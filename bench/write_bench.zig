@@ -343,13 +343,19 @@ pub fn main(init: std.process.Init) !void {
             opts.wal_batch_size = @intCast(try parseUsize(args.next() orelse return error.MissingArg));
         } else if (std.mem.eql(u8, arg, "--no-direct")) {
             opts.wal_direct_io = false;
+        } else {
+            std.debug.print("unknown argument '{s}'\n", .{arg});
+            return error.UnknownArgument;
         }
     }
 
     const cpus = std.Thread.getCpuCount() catch 1;
 
-    std.Io.Dir.cwd().createDirPath(io, opts.dir) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, opts.dir) catch {};
+    const dir_claim = claimBenchDir(io, opts.dir) catch |err| {
+        if (err == error.BenchDirNotEmpty) std.debug.print("--dir {s} is not empty; give the bench an empty or missing directory\n", .{opts.dir});
+        return err;
+    };
+    defer releaseBenchDir(io, opts.dir, dir_claim);
 
     const keys = try allocator.alloc(u64, opts.ops);
     defer allocator.free(keys);
@@ -434,6 +440,26 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("    parallelism (WAL append lock, apply mutex, per-tree RwLock, free-list mutex) plus N fsync lanes.\n", .{});
 }
 
+const BenchDirClaim = enum { created, borrowed };
+
+fn claimBenchDir(io: std.Io, path: []const u8) !BenchDirClaim {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            try std.Io.Dir.cwd().createDirPath(io, path);
+            return .created;
+        },
+        else => return err,
+    };
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    if (try iterator.next(io) != null) return error.BenchDirNotEmpty;
+    return .borrowed;
+}
+
+fn releaseBenchDir(io: std.Io, path: []const u8, claim: BenchDirClaim) void {
+    if (claim == .created) std.Io.Dir.cwd().deleteTree(io, path) catch {};
+}
+
 fn printSpeedup(title: []const u8, items: []const ConfigSummary) void {
     if (items.len == 0) return;
     const base_median = items[0].stats.median;
@@ -448,4 +474,42 @@ fn printSpeedup(title: []const u8, items: []const ConfigSummary) void {
             if (c.shard_count == 1) "(baseline)" else if (clean) "(distributions do not overlap)" else "(ranges overlap — treat as within noise)",
         });
     }
+}
+
+fn tmpPath(tmp: *std.testing.TmpDir, buffer: []u8) ![]const u8 {
+    const len = try tmp.dir.realPathFile(std.testing.io, ".", buffer);
+    return buffer[0..len];
+}
+
+test "the bench refuses a non-empty --dir and leaves its files alone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "important.txt", .{});
+    file.close(std.testing.io);
+
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&tmp, &buffer);
+    if (claimBenchDir(std.testing.io, path)) |claim| {
+        releaseBenchDir(std.testing.io, path, claim);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.BenchDirNotEmpty, err);
+
+    try tmp.dir.access(std.testing.io, "important.txt", .{});
+}
+
+test "the bench removes a --dir it created and keeps an empty one it was given" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const given = try tmpPath(&tmp, &buffer);
+
+    try std.testing.expectEqual(BenchDirClaim.borrowed, try claimBenchDir(std.testing.io, given));
+    releaseBenchDir(std.testing.io, given, .borrowed);
+    try std.Io.Dir.cwd().access(std.testing.io, given, .{});
+
+    var created_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const created = try std.fmt.bufPrint(&created_buffer, "{s}/fresh", .{given});
+    try std.testing.expectEqual(BenchDirClaim.created, try claimBenchDir(std.testing.io, created));
+    releaseBenchDir(std.testing.io, created, .created);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, created, .{}));
 }
