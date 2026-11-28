@@ -287,33 +287,24 @@ pub const EpollServer = struct {
                 continue;
             }
 
-            const free = self.findFreeSlot() orelse {
-                if (self.evictIdleConnection()) |_| {
-                    const retry_free = self.findFreeSlot() orelse {
-                        sys.close(client_fd);
-                        continue;
-                    };
-                    self.setupConnection(client_fd, retry_free.conn, retry_free.idx);
-                    continue;
-                }
-                log.warn("No free connection slots, rejecting fd={d}", .{client_fd});
+            if (!self.hasCapacity()) self.evictIdleConnection();
+            if (!self.hasCapacity()) {
+                log.warn("No free connection slot or buffer, rejecting fd={d} (pool={d})", .{ client_fd, self.buf_pool_size });
                 sys.close(client_fd);
                 continue;
-            };
+            }
 
-            self.setupConnection(client_fd, free.conn, free.idx);
+            const free = self.findFreeSlot().?;
+            self.setupConnection(client_fd, free.conn, free.idx, self.acquireBuffer().?);
         }
     }
 
-    fn setupConnection(self: *Self, client_fd: sys.fd_t, slot: *connection.Connection, slot_idx: u16) void {
-        sys.setsockopt(client_fd, sys.IPPROTO.TCP, sys.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+    fn hasCapacity(self: *const Self) bool {
+        return self.free_slot_count > 0 and self.free_count > 0;
+    }
 
-        const bp = self.acquireBuffer() orelse {
-            log.warn("Buffer pool exhausted, rejecting fd={d} (pool={d})", .{ client_fd, self.buf_pool_size });
-            sys.close(client_fd);
-            self.returnSlot(slot_idx);
-            return;
-        };
+    fn setupConnection(self: *Self, client_fd: sys.fd_t, slot: *connection.Connection, slot_idx: u16, bp: *connection.BufferPair) void {
+        sys.setsockopt(client_fd, sys.IPPROTO.TCP, sys.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
 
         slot.fd = client_fd;
         slot.phase = .reading_request;
@@ -356,9 +347,9 @@ pub const EpollServer = struct {
         }
 
         if (events & sys.EPOLL.IN != 0 and conn.phase == .reading_request) {
-            conn.last_activity = sys.timestamp();
             if (self.drainAndProcess(fd, conn)) return;
             if (conn.response_len > 0) {
+                conn.last_activity = sys.timestamp();
                 if (conn.gate_durable_seq != 0) {
                     conn.phase = .awaiting_durability;
                     conn.parked_at_ms = sys.milliTimestamp();
@@ -551,30 +542,29 @@ pub const EpollServer = struct {
         const now = sys.timestamp();
         for (&self.connections) |*c| {
             if (!c.isActive() or c.fd == -1) continue;
-            if (c.phase != .reading_request) continue;
+            if (!isIdleCandidate(c)) continue;
             if (now - c.last_activity > CONNECTION_TIMEOUT_S) {
                 self.closeConnection(c.fd);
             }
         }
     }
 
-    fn evictIdleConnection(self: *Self) ?u16 {
+    fn evictIdleConnection(self: *Self) void {
         var oldest_time: i64 = std.math.maxInt(i64);
         var oldest_fd: sys.fd_t = -1;
 
         for (&self.connections) |*c| {
-            if (c.phase == .reading_request and c.last_activity < oldest_time) {
+            if (isIdleCandidate(c) and c.last_activity < oldest_time) {
                 oldest_time = c.last_activity;
                 oldest_fd = c.fd;
             }
         }
 
-        if (oldest_fd != -1) {
-            const slot_idx = self.fd_to_slot.get(oldest_fd);
-            self.closeConnection(oldest_fd);
-            return slot_idx;
-        }
-        return null;
+        if (oldest_fd != -1) self.closeConnection(oldest_fd);
+    }
+
+    fn isIdleCandidate(c: *const connection.Connection) bool {
+        return c.phase == .reading_request or c.phase == .writing_response;
     }
 
     fn findConnection(self: *Self, fd: sys.fd_t) ?*connection.Connection {
@@ -802,9 +792,100 @@ test "a connection epoll refuses gives its slot and buffer back" {
     const buffers_before = server.free_count;
 
     const free = server.findFreeSlot().?;
-    server.setupConnection(not_pollable, free.conn, free.idx);
+    server.setupConnection(not_pollable, free.conn, free.idx, server.acquireBuffer().?);
 
     try std.testing.expectEqual(slots_before, server.free_slot_count);
     try std.testing.expectEqual(buffers_before, server.free_count);
     try std.testing.expect(!server.fd_to_slot.contains(not_pollable));
+}
+
+fn socketPair() ![2]sys.fd_t {
+    var fds: [2]sys.fd_t = undefined;
+    const rc = std.os.linux.socketpair(sys.AF.UNIX, sys.SOCK.STREAM | sys.SOCK.NONBLOCK | sys.SOCK.CLOEXEC, 0, &fds);
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.SocketPairFailed;
+    return fds;
+}
+
+fn injectConnection(server: *EpollServer, fd: sys.fd_t, phase: connection.Phase) !*connection.Connection {
+    const free = server.findFreeSlot().?;
+    free.conn.fd = fd;
+    free.conn.buf = server.acquireBuffer().?;
+    free.conn.phase = phase;
+    free.conn.last_activity = sys.timestamp();
+    try server.fd_to_slot.put(fd, free.idx);
+    var ev = sys.epoll_event{
+        .events = sys.EPOLL.IN | sys.EPOLL.ET | sys.EPOLL.HUP | sys.EPOLL.ERR,
+        .data = .{ .fd = fd },
+    };
+    try sys.epollCtl(server.epoll_fd, sys.EPOLL.CTL_ADD, fd, &ev);
+    return free.conn;
+}
+
+test "a connection that stops reading its response is swept after the timeout" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+
+    const conn = try injectConnection(server, pair[0], .writing_response);
+    conn.response_len = 16;
+    conn.last_activity = sys.timestamp() - CONNECTION_TIMEOUT_S - 1;
+
+    server.sweepIdleConnections();
+
+    try std.testing.expect(!server.fd_to_slot.contains(pair[0]));
+    try std.testing.expectEqual(server.buf_pool_size, server.free_count);
+}
+
+test "a client that trickles partial request bytes is still swept after the timeout" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const pair = try socketPair();
+    defer sys.close(pair[1]);
+
+    const conn = try injectConnection(server, pair[0], .reading_request);
+    conn.last_activity = sys.timestamp() - CONNECTION_TIMEOUT_S - 1;
+
+    _ = try sys.write(pair[1], "x");
+    server.handleEvent(pair[0], sys.EPOLL.IN);
+    server.sweepIdleConnections();
+
+    try std.testing.expect(!server.fd_to_slot.contains(pair[0]));
+}
+
+test "a full buffer pool evicts the longest-idle connection to admit a newcomer" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    var clients: [BUFFER_POOL_SIZE + 1]sys.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |fd| sys.close(fd);
+
+    for (0..server.buf_pool_size) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+    server.acceptConnection();
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+
+    const now = sys.timestamp();
+    var longest_idle_fd: sys.fd_t = -1;
+    for (&server.connections) |*c| {
+        if (!c.isActive()) continue;
+        c.last_activity = now - 5;
+        if (longest_idle_fd == -1) {
+            c.phase = .writing_response;
+            c.last_activity = now - 20;
+            longest_idle_fd = c.fd;
+        }
+    }
+
+    clients[opened] = try connectLoopback(port);
+    opened += 1;
+    server.acceptConnection();
+
+    try std.testing.expect(!server.fd_to_slot.contains(longest_idle_fd) or server.findConnection(longest_idle_fd).?.last_activity != now - 20);
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+    try std.testing.expectEqual(server.buf_pool_size, server.fd_to_slot.count());
 }
