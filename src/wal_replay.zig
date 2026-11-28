@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const wal = @import("wal.zig");
 
+const log = std.log.scoped(.wal_replay);
+
 const MAX_REPLAY_DATA_LEN: usize = 16 * 1024 * 1024;
 
 const BLOCK_SIZE: usize = 4096;
@@ -147,10 +149,21 @@ pub fn replayWal(io: Io, dir: []const u8, min_sequence: u64, callback: anytype) 
     defer reader.close();
 
     var last_seq: u64 = 0;
+    var next_sequence: u64 = min_sequence + 1;
 
     while (try reader.next()) |entry| {
         if (entry.sequence > min_sequence) {
+            // Entries above the checkpoint must continue it without a hole. A hole means this
+            // WAL does not belong to this store.dat (an older backup beside a newer WAL, or a WAL
+            // from another store): replaying across it would apply a suffix to the wrong base.
+            // Entries at or below the checkpoint are skipped and may start anywhere, because a
+            // checkpoint that crashed before truncating leaves them behind.
+            if (entry.sequence != next_sequence) {
+                log.warn("WAL gap: the store is checkpointed at sequence {d} but the next WAL entry is {d}", .{ next_sequence - 1, entry.sequence });
+                return error.WalGap;
+            }
             try callback.apply(entry);
+            next_sequence += 1;
         }
         last_seq = entry.sequence;
     }
@@ -483,4 +496,47 @@ test "fuzz: WAL reader tolerates arbitrary file bytes" {
             &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF },
         },
     });
+}
+
+fn writeRawEntries(tmp_dir: []const u8, sequences: []const u64) !void {
+    const path = try Io.Dir.path.join(std.testing.allocator, &.{ tmp_dir, "wal.bin" });
+    defer std.testing.allocator.free(path);
+    const file = try Io.Dir.cwd().createFile(std.testing.io, path, .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+
+    var offset: u64 = 0;
+    for (sequences) |sequence| {
+        const data = "entry";
+        const header = wal.WalEntryHeader{
+            .sequence = sequence,
+            .op_code = test_op,
+            .data_len = data.len,
+            .checksum = std.hash.crc.Crc32.hash(data),
+        };
+        try file.writePositionalAll(std.testing.io, std.mem.asBytes(&header), offset);
+        try file.writePositionalAll(std.testing.io, data, offset + wal.HEADER_SIZE);
+        offset += wal.HEADER_SIZE + data.len;
+    }
+}
+
+test "wal_replay: a gap between the checkpoint and the first entry above it is refused" {
+    // Goal: replay must refuse a WAL that does not continue the checkpointed sequence, and still
+    // accept one whose entries all sit at or below it. Method: write entries 5 and 6 by hand and
+    // replay them over checkpoints at 2 (a gap), 4 (contiguous) and 6 (nothing left to apply).
+    const tmp_dir = "/tmp/wal_replay_test_gap";
+    resetTestDir(tmp_dir);
+    defer removeTestDir(tmp_dir);
+    try writeRawEntries(tmp_dir, &.{ 5, 6 });
+
+    var refused = TestCollector{};
+    try std.testing.expectError(error.WalGap, replayWal(std.testing.io, tmp_dir, 2, &refused));
+    try std.testing.expectEqual(@as(usize, 0), refused.count);
+
+    var contiguous = TestCollector{};
+    try std.testing.expectEqual(@as(u64, 6), try replayWal(std.testing.io, tmp_dir, 4, &contiguous));
+    try std.testing.expectEqual(@as(usize, 2), contiguous.count);
+
+    var covered = TestCollector{};
+    try std.testing.expectEqual(@as(u64, 6), try replayWal(std.testing.io, tmp_dir, 6, &covered));
+    try std.testing.expectEqual(@as(usize, 0), covered.count);
 }

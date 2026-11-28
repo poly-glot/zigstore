@@ -1668,3 +1668,36 @@ test "a drain that fails midway keeps the newest value visible and the retry dra
     try std.testing.expectEqualSlices(u8, "two", (try store.tree("by_id").search(&codec.encodeU64(2), &buf)).?);
     try std.testing.expect(store.memtable("by_id").get(&codec.encodeU64(2)) == .not_found);
 }
+
+test "recover refuses an older store.dat beside a newer WAL instead of replaying across the gap" {
+    // Goal: a restored backup of store.dat must not silently absorb a WAL tail that does not
+    // continue it. Method: copy store.dat at sequence 2, commit and checkpoint 3..4, commit 5..6
+    // and crash, put the copy back, and recover.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const store = try openTestStore(allocator, &tmp);
+        _ = try commitKey(store, 1);
+        _ = try commitKey(store, 2);
+        _ = try store.checkpoint();
+        try tmp.dir.copyFile("store.dat", tmp.dir, "backup.dat", std.testing.io, .{});
+        _ = try commitKey(store, 3);
+        _ = try commitKey(store, 4);
+        _ = try store.checkpoint();
+        _ = try commitKey(store, 5);
+        _ = try commitKey(store, 6);
+        crashClose(store);
+    }
+    try tmp.dir.rename("backup.dat", tmp.dir, "store.dat", std.testing.io);
+
+    // The replay `recover` runs, called directly so the refusal is not also logged as an error.
+    const store = try openTestStore(allocator, &tmp);
+    defer crashClose(store);
+    try std.testing.expectEqual(@as(u64, 2), store.header.seq);
+    var applier = CountingApplier{};
+    const replayed = wal_replay.replayWal(std.testing.io, store.config.data_dir, store.header.seq, &applier);
+    try std.testing.expectError(error.WalGap, replayed);
+    try std.testing.expectEqual(@as(usize, 0), applier.count);
+}

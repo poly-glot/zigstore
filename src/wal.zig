@@ -586,7 +586,19 @@ pub const WalWriter = struct {
                     last_seq = record.sequence;
                     pos = record.end;
                 },
-                .preallocated => break,
+                .preallocated => {
+                    // A zeroed header is normally the fallocated tail, but a lost block also
+                    // reads as zeros, so apply the same refusal rule as a corrupt record.
+                    const trailing = try countValidRecordsAfter(file.handle, pos, file_size, last_seq, &data_buf, allocator, batch_size);
+                    if (trailing > batch_size) {
+                        log.warn("WAL: zeroed record header at offset {d} is followed by {d} valid records (more than one batch of {d}); refusing to start", .{ pos, trailing, batch_size });
+                        return error.WalCorrupt;
+                    }
+                    if (trailing > 0) {
+                        log.warn("WAL: truncating at a zeroed record header at offset {d}: {d} trailing records discarded", .{ pos, trailing });
+                    }
+                    break;
+                },
                 .padding => {
                     const next_block = std.mem.alignForward(u64, pos + 1, BLOCK_SIZE);
                     if (next_block >= file_size) break;
@@ -598,7 +610,7 @@ pub const WalWriter = struct {
                         log.warn("WAL: corrupt record at offset {d} is followed by {d} valid records (more than one batch of {d}); refusing to start", .{ pos, trailing, batch_size });
                         return error.WalCorrupt;
                     }
-                    log.warn("WAL: truncating torn tail at offset {d}: {d} bytes, {d} unacknowledged records discarded", .{ pos, file_size - pos, trailing });
+                    log.warn("WAL: truncating torn tail at offset {d}: {d} bytes, {d} trailing records discarded", .{ pos, file_size - pos, trailing });
                     break;
                 },
             }
@@ -1281,4 +1293,26 @@ test "the flusher writes nothing once a flush has failed" {
     try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(later));
     try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
     try std.testing.expectEqual(@as(u64, 0), try writer.file.length(std.testing.io));
+}
+
+test "a zeroed record header followed by more than a batch of valid records refuses recovery" {
+    // Goal: a lost block that reads as zeros must not silently truncate acknowledged records
+    // written after it. Method: zero the first header, put six valid records in the next block,
+    // and open with a batch size of four.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    {
+        const file = try tmp.dir.createFile(std.testing.io, "wal.bin", .{ .read = true });
+        defer file.close(std.testing.io);
+        const zeros: [HEADER_SIZE]u8 = @splat(0);
+        try file.writePositionalAll(std.testing.io, &zeros, 0);
+        var offset: u64 = BLOCK_SIZE;
+        var sequence: u64 = 1;
+        while (sequence <= 6) : (sequence += 1) offset = try writeValidRecord(file, offset, sequence, "acked");
+    }
+
+    try std.testing.expectError(error.WalCorrupt, WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false));
 }
