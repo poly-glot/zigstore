@@ -148,6 +148,15 @@ fn StructOf(comptime layout: std.builtin.Type.ContainerLayout, comptime fields: 
     return @Struct(layout, null, &frozen_names, &frozen_types, &@splat(.{}));
 }
 
+/// The page count of a `cache_size_mb` budget. Computed in u64 because the megabyte count is
+/// operator input: 4096 MB already overflows u32 bytes. A budget whose frame count does not fit
+/// the cache's u32 counters is refused rather than truncated.
+fn cachePageCount(cache_size_mb: u32) error{CacheSizeTooLarge}!u32 {
+    const pages = @divExact(@as(u64, cache_size_mb) * 1024 * 1024, page.PAGE_SIZE);
+    if (pages > std.math.maxInt(u32)) return error.CacheSizeTooLarge;
+    return @intCast(pages);
+}
+
 fn headerPrefixSize(comptime s: Schema) usize {
     comptime {
         var size: usize = 4 * @sizeOf(u32) + 3 * @sizeOf(u64);
@@ -389,7 +398,7 @@ pub fn Engine(comptime s: Schema) type {
                 try file_header.validate(header, s.magic, s.format_version);
             }
 
-            const cache_pages = (config.cache_size_mb * 1024 * 1024) / page.PAGE_SIZE;
+            const cache_pages = try cachePageCount(config.cache_size_mb);
             var cache = try page_cache.PageCache.init(io, allocator, file, cache_pages);
             errdefer cache.deinit();
 
@@ -1781,4 +1790,12 @@ test "a pressure flush waits for the WAL and writes no page whose record is not 
     }
     try std.testing.expectError(error.WalFlushFailed, store.flushPages());
     w.front.clearRetainingCapacity();
+}
+
+test "cache sizes of 4096 MB and more are computed without overflow, and absurd ones refused" {
+    // Goal: an operator's cache size must yield a page count or an error, never a panic.
+    // Method: compute the page count at and above the old u32 overflow point and at the maximum.
+    try std.testing.expectEqual(@as(u32, 262_144), try cachePageCount(4096));
+    try std.testing.expectEqual(@as(u32, 1_048_576), try cachePageCount(16 * 1024));
+    try std.testing.expectError(error.CacheSizeTooLarge, cachePageCount(std.math.maxInt(u32)));
 }
