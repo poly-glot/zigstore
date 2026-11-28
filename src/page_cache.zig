@@ -426,8 +426,10 @@ pub const PageCache = struct {
         // real stores carry such pages (an empty index root created at init and never touched
         // since), so it cannot be refused. It skips the CRC only; the structural check below
         // still applies, and the next write of the page stamps it.
+        // Both refusals are returned to the caller, which decides what corruption means, so they
+        // log at warn: an error log of an expected, handled failure reads as a second failure.
         if (pg.header.checksum != 0 and !page.verifyChecksum(pg)) {
-            log.err("Checksum mismatch for page {d} — data corruption detected", .{page_id});
+            log.warn("Checksum mismatch for page {d} — data corruption detected", .{page_id});
             return CacheError.DiskError;
         }
         if (!page.isStructurallyValid(pg)) {
@@ -863,4 +865,25 @@ test "a page read from disk with an impossible layout is refused, checksum or no
             try std.testing.expectError(CacheError.DiskError, cache.getPage(1));
         }
     }
+}
+
+test "a page whose checksum is stamped but wrong is refused although its layout is sound" {
+    // Goal: the CRC check on a stamped page must not be skippable; the structural check cannot
+    // see a flipped value byte. Method: write an intact leaf stamped with a valid CRC, flip one
+    // byte of its body on disk, and fetch it through the cache.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "store.dat", .{ .read = true });
+    defer file.close(std.testing.io);
+    try writeCorruptLeaf(file, leaveIntact, true);
+
+    const last_body_byte: u64 = 2 * page.PAGE_SIZE - 1;
+    var byte: [1]u8 = undefined;
+    _ = try file.readPositionalAll(std.testing.io, &byte, last_body_byte);
+    byte[0] ^= 0xFF;
+    try file.writePositionalAll(std.testing.io, &byte, last_body_byte);
+
+    var cache = try PageCache.init(std.testing.io, std.testing.allocator, file, NUM_SHARDS);
+    defer cache.deinit();
+    try std.testing.expectError(CacheError.DiskError, cache.getPage(1));
 }
