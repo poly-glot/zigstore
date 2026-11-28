@@ -1381,7 +1381,7 @@ test "append refuses a record once a flush has failed" {
 
 test "records queued behind a failed batch are never written or acknowledged" {
     // Goal: records appended while a failing batch was in flight sit in `front` after the
-    // failure; no path (sync, the flusher loop, the flusher's final drain, markDurable) may
+    // failure; no path (sync, swapAndFlush, the flusher loop and its final drain, markDurable) may
     // write them after the hole or raise the watermark over them. Method: queue two records,
     // mark the flush failed as the in-flight batch's failure would, then drive each path and
     // check the write offset and the published watermark, for both I/O modes.
@@ -1402,6 +1402,16 @@ test "records queued behind a failed batch are never written or acknowledged" {
         writer.lock.unlock(writer.io);
 
         try std.testing.expectError(error.WalFlushFailed, writer.sync());
+        try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
+
+        // `sync` refuses before it reaches `swapAndFlush`, whose own check now guards only the
+        // final flush in `deinit`. That path logs the refusal as an error, so it is driven here
+        // directly instead.
+        {
+            writer.lock.lockUncancelable(writer.io);
+            defer writer.lock.unlock(writer.io);
+            try std.testing.expectError(error.WalFlushFailed, writer.swapAndFlush());
+        }
         try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
 
         // The flusher runs on this thread with the descriptor broken. With its guards it returns
