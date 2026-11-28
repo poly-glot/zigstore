@@ -1,7 +1,8 @@
 const std = @import("std");
 
-const NUM_OCTAVES: usize = 32;
-const SUB_BUCKETS: usize = 64;
+const NUM_OCTAVES: usize = 64;
+const SUB_BUCKET_BITS: u6 = 6;
+const SUB_BUCKETS: usize = 1 << SUB_BUCKET_BITS;
 
 pub const AtomicHistogram = struct {
     buckets: [NUM_OCTAVES][SUB_BUCKETS]std.atomic.Value(u64) =
@@ -14,22 +15,12 @@ pub const AtomicHistogram = struct {
         _ = self.total_count.fetchAdd(1, .monotonic);
         _ = self.sum.fetchAdd(ns, .monotonic);
 
-        while (true) {
-            const cur = self.max_recorded.load(.monotonic);
-            if (ns <= cur) break;
-            if (self.max_recorded.cmpxchgWeak(cur, ns, .monotonic, .monotonic) == null) break;
-        }
+        _ = self.max_recorded.fetchMax(ns, .monotonic);
 
-        const o: usize = if (ns == 0) 0 else blk: {
-            const octave = @as(usize, @intCast(63 - @clz(ns)));
-            break :blk @min(octave, NUM_OCTAVES - 1);
-        };
-        const sub: usize = if (ns == 0) 0 else blk: {
-            const base: u64 = @as(u64, 1) << @intCast(o);
-            const offset = ns - base;
-            break :blk @min(@as(usize, @intCast((offset * SUB_BUCKETS) / base)), SUB_BUCKETS - 1);
-        };
-        _ = self.buckets[o][sub].fetchAdd(1, .monotonic);
+        const o: u6 = if (ns == 0) 0 else @intCast(63 - @clz(ns));
+        const offset: u64 = if (ns == 0) 0 else ns - (@as(u64, 1) << o);
+        const sub: u64 = if (o >= SUB_BUCKET_BITS) offset >> (o - SUB_BUCKET_BITS) else (offset << SUB_BUCKET_BITS) >> o;
+        _ = self.buckets[o][@intCast(sub)].fetchAdd(1, .monotonic);
     }
 
     pub fn percentile(self: *const AtomicHistogram, pct: f64) u64 {
@@ -42,14 +33,17 @@ pub const AtomicHistogram = struct {
             var s: usize = 0;
             while (s < SUB_BUCKETS) : (s += 1) {
                 cum += self.buckets[o][s].load(.monotonic);
-                if (cum >= target) {
-                    const base: u64 = if (o == 0) 0 else @as(u64, 1) << @intCast(o);
-                    const span: u64 = if (o == 0) SUB_BUCKETS else @as(u64, 1) << @intCast(o);
-                    return base + (@as(u64, s) * span) / SUB_BUCKETS;
-                }
+                if (cum >= target) return bucketFloor(@intCast(o), s);
             }
         }
         return self.max_recorded.load(.monotonic);
+    }
+
+    fn bucketFloor(o: u6, s: usize) u64 {
+        if (o == 0) return s;
+        const base: u64 = @as(u64, 1) << o;
+        if (o >= SUB_BUCKET_BITS) return base + s * (base >> SUB_BUCKET_BITS);
+        return base + ((s * base) >> SUB_BUCKET_BITS);
     }
 
     pub fn samples(self: *const AtomicHistogram) u64 {
@@ -108,4 +102,29 @@ test "AtomicHistogram: concurrent recordValue from multiple threads" {
 
     try std.testing.expectEqual(@as(u64, 3_000), h.samples());
     try std.testing.expect(h.maxValue() >= 3_999);
+}
+
+test "AtomicHistogram: percentiles keep their resolution for samples above 4.29 s" {
+    var h: AtomicHistogram = .{};
+    for (0..100) |_| h.recordValue(60 * std.time.ns_per_s);
+
+    const p50 = h.percentile(50.0);
+    try std.testing.expect(p50 > 59 * std.time.ns_per_s);
+    try std.testing.expect(p50 <= 60 * std.time.ns_per_s);
+}
+
+test "AtomicHistogram: recordValue accepts every u64, up to the largest" {
+    var h: AtomicHistogram = .{};
+    h.recordValue(std.math.maxInt(u64));
+    h.recordValue((1 << 58) + (1 << 31));
+
+    try std.testing.expectEqual(@as(u64, 2), h.samples());
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), h.maxValue());
+    try std.testing.expect(h.percentile(100.0) >= 1 << 63);
+}
+
+test "AtomicHistogram: values below one sub-bucket span land in their own bucket floor" {
+    var h: AtomicHistogram = .{};
+    h.recordValue(40);
+    try std.testing.expectEqual(@as(u64, 40), h.percentile(100.0));
 }
