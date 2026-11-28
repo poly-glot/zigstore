@@ -79,75 +79,92 @@ pub fn run(
 const sys = @import("sys.zig");
 const connection = @import("connection.zig");
 
-fn countThreads() usize {
-    var dir = std.Io.Dir.cwd().openDir(std.testing.io, "/proc/self/task", .{ .iterate = true }) catch return 0;
-    defer dir.close(std.testing.io);
-    var iterator = dir.iterate();
-    var count: usize = 0;
-    while (iterator.next(std.testing.io) catch null) |_| count += 1;
-    return count;
-}
-
-/// A thread that `join` has just returned for can still be listed in /proc/self/task while
-/// it finishes exiting, so one read can count it. Poll until the count settles on `expected`,
-/// for at most about a second, so a reactor that was never stopped or joined still fails.
-fn awaitThreadCount(expected: usize) usize {
-    var count = countThreads();
-    for (0..500) |_| {
-        if (count == expected) break;
-        std.testing.io.sleep(.fromNanoseconds(2 * std.time.ns_per_ms), .awake) catch {};
-        count = countThreads();
+/// Turns each spawned reactor's exit into a count a hook can read. A `createMulti` reactor skips
+/// `on_shutdown`; switching it on for `reactors[1..]` makes the last act of each reactor thread an
+/// increment, and `join` orders that increment before `run`'s hooks, so the count proves the join
+/// without any timing. Counting /proc/self/task cannot: a joined thread stays listed there while
+/// the kernel finishes its exit. Returns how many reactors already invoked `on_shutdown` before
+/// the switch, which must be none.
+fn countReactorExits(reactors: []*epoll.EpollServer, on_exit: *const fn (ctx: *anyopaque) void) u32 {
+    var invoking: u32 = 0;
+    for (reactors) |r| {
+        if (r.invokes_shutdown_hook) invoking += 1;
     }
-    return count;
+    for (reactors[1..]) |r| {
+        r.handler.on_shutdown = on_exit;
+        r.invokes_shutdown_hook = true;
+    }
+    return invoking;
 }
 
 const StartupFailureProbe = struct {
-    var threads_before_spawn: usize = 0;
-    var threads_before_free: usize = 0;
+    var reactors_spawned: u32 = 0;
+    var reactors_exited: std.atomic.Value(u32) = .init(0);
+    var reactors_exited_before_free: u32 = 0;
 
     fn processFrames(_: *anyopaque, _: *connection.Connection) void {}
 
     fn breakPrimary(_: *anyopaque, reactors: []*epoll.EpollServer) void {
-        threads_before_spawn = countThreads();
+        reactors_spawned = @intCast(reactors.len - 1);
+        reactors_exited.store(0, .release);
+        _ = countReactorExits(reactors, reactorExited);
         sys.close(reactors[0].epoll_fd);
         reactors[0].epoll_fd = sys.eventfd(0) catch unreachable;
     }
 
-    fn recordThreads(_: *anyopaque) void {
-        threads_before_free = awaitThreadCount(threads_before_spawn);
+    fn reactorExited(_: *anyopaque) void {
+        _ = reactors_exited.fetchAdd(1, .acq_rel);
+    }
+
+    fn recordExits(_: *anyopaque) void {
+        reactors_exited_before_free = reactors_exited.load(.acquire);
     }
 };
 
 test "run stops and joins the reactor threads it started before it frees them on a start-up error" {
+    // Goal: when the primary reactor fails at start-up, every spawned reactor thread has exited
+    // before `on_reactors_down` and the frees after it. Method: break the primary's epoll fd so
+    // its loop fails at once, and count spawned-reactor exits as `on_reactors_down` sees them.
     var ctx: u8 = 0;
     const handler = epoll.Handler{ .process_frames = StartupFailureProbe.processFrames, .header_size = 8 };
     const config = ServerConfig{ .port = 0, .thread_count = 4 };
 
     try std.testing.expectError(error.InvalidArgument, run(void, &ctx, handler, config, .{
         .on_reactors_up = StartupFailureProbe.breakPrimary,
-        .on_reactors_down = StartupFailureProbe.recordThreads,
+        .on_reactors_down = StartupFailureProbe.recordExits,
     }));
-    try std.testing.expect(StartupFailureProbe.threads_before_spawn > 0);
-    try std.testing.expectEqual(StartupFailureProbe.threads_before_spawn, StartupFailureProbe.threads_before_free);
+    try std.testing.expect(StartupFailureProbe.reactors_spawned > 0);
+    try std.testing.expectEqual(StartupFailureProbe.reactors_spawned, StartupFailureProbe.reactors_exited_before_free);
 }
 
 const ShutdownHookProbe = struct {
     var calls: std.atomic.Value(u32) = .init(0);
-    var threads_before_spawn: usize = 0;
-    var threads_at_hook: usize = 0;
+    var reactors_spawned: u32 = 0;
+    var reactors_invoking_hook: u32 = 0;
+    var reactors_exited: std.atomic.Value(u32) = .init(0);
+    var reactors_exited_at_hook: u32 = 0;
 
     fn stopEveryReactor(_: *anyopaque, reactors: []*epoll.EpollServer) void {
-        threads_before_spawn = countThreads();
+        reactors_spawned = @intCast(reactors.len - 1);
+        reactors_exited.store(0, .release);
+        reactors_invoking_hook = countReactorExits(reactors, reactorExited);
         for (reactors) |r| r.stop();
+    }
+
+    fn reactorExited(_: *anyopaque) void {
+        _ = reactors_exited.fetchAdd(1, .acq_rel);
     }
 
     fn onShutdown(_: *anyopaque) void {
         _ = calls.fetchAdd(1, .acq_rel);
-        threads_at_hook = awaitThreadCount(threads_before_spawn);
+        reactors_exited_at_hook = reactors_exited.load(.acquire);
     }
 };
 
 test "run invokes on_shutdown exactly once, after every reactor has stopped" {
+    // Goal: `on_shutdown` runs once, from `run`, after every spawned reactor thread has exited.
+    // Method: stop every reactor as soon as they exist, count spawned-reactor exits, and read
+    // the count and the call count from inside `on_shutdown`.
     var ctx: u8 = 0;
     const handler = epoll.Handler{
         .process_frames = StartupFailureProbe.processFrames,
@@ -159,5 +176,7 @@ test "run invokes on_shutdown exactly once, after every reactor has stopped" {
     try run(void, &ctx, handler, config, .{ .on_reactors_up = ShutdownHookProbe.stopEveryReactor });
 
     try std.testing.expectEqual(@as(u32, 1), ShutdownHookProbe.calls.load(.acquire));
-    try std.testing.expectEqual(ShutdownHookProbe.threads_before_spawn, ShutdownHookProbe.threads_at_hook);
+    try std.testing.expectEqual(@as(u32, 0), ShutdownHookProbe.reactors_invoking_hook);
+    try std.testing.expect(ShutdownHookProbe.reactors_spawned > 0);
+    try std.testing.expectEqual(ShutdownHookProbe.reactors_spawned, ShutdownHookProbe.reactors_exited_at_hook);
 }
