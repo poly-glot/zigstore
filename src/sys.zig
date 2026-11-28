@@ -1,7 +1,7 @@
 //! Raw Linux syscalls for the io-free hot path: the `O_DIRECT` WAL open, positional reads
 //! and writes, `fsync`/`fdatasync`, `fallocate`, the epoll reactor and its sockets, and the
-//! wall clock. Every wrapper retries `EINTR` and maps `errno` to a small named error set;
-//! nothing here takes a `std.Io`. The cold path (create, rename, copy, delete, stat, the
+//! monotonic clock its deadlines and latencies are measured on. Every wrapper retries `EINTR`
+//! and maps `errno` to a small named error set; nothing here takes a `std.Io`. The cold path (create, rename, copy, delete, stat, the
 //! replay reader) goes through `std.Io` instead.
 
 const std = @import("std");
@@ -237,23 +237,23 @@ pub fn poll(fds: []linux.pollfd, timeout_ms: i32) Error!usize {
     }
 }
 
-fn realtime() linux.timespec {
+fn monotonic() linux.timespec {
     var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.REALTIME, &ts);
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
     return ts;
 }
 
 pub fn timestamp() i64 {
-    return @intCast(realtime().sec);
+    return @intCast(monotonic().sec);
 }
 
 pub fn milliTimestamp() i64 {
-    const ts = realtime();
+    const ts = monotonic();
     return @as(i64, @intCast(ts.sec)) * std.time.ms_per_s + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_ms);
 }
 
 pub fn nanoTimestamp() i128 {
-    const ts = realtime();
+    const ts = monotonic();
     return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
@@ -278,4 +278,14 @@ test "open maps a missing path to FileNotFound and a missing feature to Operatio
 test "epollWait on a closed descriptor fails instead of reporting an empty poll" {
     var events: [1]linux.epoll_event = undefined;
     try std.testing.expectError(error.BadFileDescriptor, epollWait(-1, &events, 0));
+}
+
+test "the reactor clock is monotonic, so a wall-clock step cannot move its deadlines" {
+    var reference: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &reference);
+    const reference_ms = @as(i64, @intCast(reference.sec)) * std.time.ms_per_s;
+
+    try std.testing.expect(@abs(milliTimestamp() - reference_ms) < 5 * std.time.ms_per_s);
+    try std.testing.expect(@abs(timestamp() - @as(i64, @intCast(reference.sec))) < 5);
+    try std.testing.expect(@abs(@divTrunc(nanoTimestamp(), std.time.ns_per_ms) - reference_ms) < 5 * std.time.ms_per_s);
 }
