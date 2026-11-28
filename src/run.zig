@@ -83,8 +83,8 @@ const connection = @import("connection.zig");
 /// `on_shutdown`; switching it on for `reactors[1..]` makes the last act of each reactor thread an
 /// increment, and `join` orders that increment before `run`'s hooks, so the count proves the join
 /// without any timing. Counting /proc/self/task cannot: a joined thread stays listed there while
-/// the kernel finishes its exit. Returns how many reactors already invoked `on_shutdown` before
-/// the switch, which must be none.
+/// the kernel finishes its exit. Returns how many reactors had `invokes_shutdown_hook` set before
+/// the switch, which must be none: such a reactor would call `on_shutdown` itself.
 fn countReactorExits(reactors: []*epoll.EpollServer, on_exit: *const fn (ctx: *anyopaque) void) u32 {
     var invoking: u32 = 0;
     for (reactors) |r| {
