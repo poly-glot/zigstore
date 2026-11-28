@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const sys = @import("sys.zig");
+const snapshot = @import("snapshot.zig");
 const TimedCondition = @import("timed_condition.zig").TimedCondition;
 
 const log = std.log.scoped(.wal);
@@ -96,7 +97,10 @@ pub const WalWriter = struct {
         };
 
         const file, const direct_io = blk: {
-            if (want_direct_io) break :blk openWithDirect(io, path);
+            if (want_direct_io) break :blk openWithDirect(io, path) catch |err| {
+                scan_file.close(io);
+                return err;
+            };
             const buffered = openOrCreateFile(io, path) catch |err| {
                 scan_file.close(io);
                 return err;
@@ -216,11 +220,10 @@ pub const WalWriter = struct {
         if (self.notifier) |n| n.fire();
     }
 
+    /// Start the background flusher. The caller decides what a failure means, so it is returned,
+    /// not logged; `Engine.init` refuses to open a store without one.
     pub fn startFlusher(self: *WalWriter) !void {
-        self.flusher_thread = std.Thread.spawn(.{}, flusherLoop, .{self}) catch |err| {
-            log.err("Failed to spawn WAL flusher thread: {}", .{err});
-            return err;
-        };
+        self.flusher_thread = try std.Thread.spawn(.{}, flusherLoop, .{self});
     }
 
     pub fn deinit(self: *WalWriter) void {
@@ -270,7 +273,9 @@ pub const WalWriter = struct {
     }
 
     pub fn append(self: *WalWriter, op_code: u8, data: []const u8) !u64 {
-        if (data.len > std.math.maxInt(u32)) return error.Overflow;
+        // Recovery refuses a record above this bound, so acknowledging one would write a WAL
+        // the store cannot boot from. Refuse before a sequence is taken.
+        if (data.len > MAX_RECOVERY_DATA_LEN) return error.RecordTooLarge;
 
         const checksum = std.hash.crc.Crc32.hash(data);
 
@@ -278,6 +283,9 @@ pub const WalWriter = struct {
         defer self.lock.unlock(self.io);
 
         while (self.appends_paused) self.append_cond.waitUncancelable(self.io, &self.lock);
+        // A failed flush is permanent: no later record may be written after the hole, or a
+        // later success would make the lost record look durable.
+        if (self.fsync_failed) return error.WalFlushFailed;
         try self.front.ensureUnusedCapacity(self.allocator, HEADER_SIZE + data.len);
 
         self.sequence += 1;
@@ -372,6 +380,7 @@ pub const WalWriter = struct {
         }
 
         if (self.front.items.len == 0) return;
+        if (self.fsync_failed) return error.WalFlushFailed;
 
         const flush_seq = self.pending_max_seq;
 
@@ -393,6 +402,8 @@ pub const WalWriter = struct {
     }
 
     fn markDurable(self: *WalWriter, flush_seq: u64) void {
+        // The watermark covers every sequence below it, so it must never pass a failed batch.
+        if (self.fsync_failed) return;
         if (flush_seq > self.last_durable_seq) self.last_durable_seq = flush_seq;
         self.durable_offset = self.write_offset;
         self.publishDurable();
@@ -452,6 +463,13 @@ pub const WalWriter = struct {
         while (!self.shutdown.load(.acquire)) {
             self.lock.lockUncancelable(self.io);
 
+            // After a failure the flusher writes nothing more: in direct-I/O mode a later batch
+            // would overwrite the failed one at the same offset and replay would never see it.
+            if (self.fsync_failed) {
+                self.lock.unlock(self.io);
+                break;
+            }
+
             if (self.entry_count < self.batch_size and !self.shutdown.load(.acquire)) {
                 self.flush_cond.timedWait(self.io, &self.lock, 2 * std.time.ns_per_ms);
             }
@@ -487,7 +505,7 @@ pub const WalWriter = struct {
         }
 
         self.lock.lockUncancelable(self.io);
-        if (self.front.items.len > 0) {
+        if (self.front.items.len > 0 and !self.fsync_failed) {
             const flush_seq = self.pending_max_seq;
             const tmp = self.front;
             self.front = self.back;
@@ -512,7 +530,7 @@ pub const WalWriter = struct {
         self.lock.unlock(self.io);
     }
 
-    fn openWithDirect(io: Io, path: []const u8) struct { Io.File, bool } {
+    fn openWithDirect(io: Io, path: []const u8) !struct { Io.File, bool } {
         const flags: sys.OpenFlags = .{
             .ACCMODE = .RDWR,
             .CREAT = true,
@@ -521,7 +539,7 @@ pub const WalWriter = struct {
         };
         const direct_fd = sys.open(path, flags, 0o644) catch |err| {
             log.warn("WAL: O_DIRECT open failed ({}); using buffered I/O", .{err});
-            const fallback = openOrCreateFile(io, path) catch unreachable;
+            const fallback = try openOrCreateFile(io, path);
             return .{ fallback, false };
         };
         return .{ Io.File{ .handle = direct_fd, .flags = .{ .nonblocking = false } }, true };
@@ -530,7 +548,11 @@ pub const WalWriter = struct {
     fn openOrCreateFile(io: Io, path: []const u8) !Io.File {
         return Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write }) catch |err| switch (err) {
             error.FileNotFound => {
-                return try Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false });
+                const created = try Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false });
+                // The records are fdatasync'd, but the new directory entry is not: without this
+                // a power loss after the first acknowledged commit could lose wal.bin itself.
+                snapshot.fsyncDir(Io.Dir.path.dirname(path) orelse ".");
+                return created;
             },
             else => return err,
         };
@@ -573,7 +595,19 @@ pub const WalWriter = struct {
                     last_seq = record.sequence;
                     pos = record.end;
                 },
-                .preallocated => break,
+                .preallocated => {
+                    // A zeroed header is normally the fallocated tail, but a lost block also
+                    // reads as zeros, so apply the same refusal rule as a corrupt record.
+                    const trailing = try countValidRecordsAfter(file.handle, pos, file_size, last_seq, &data_buf, allocator, batch_size);
+                    if (trailing > batch_size) {
+                        log.warn("WAL: zeroed record header at offset {d} is followed by {d} valid records (more than one batch of {d}); refusing to start", .{ pos, trailing, batch_size });
+                        return error.WalCorrupt;
+                    }
+                    if (trailing > 0) {
+                        log.warn("WAL: truncating at a zeroed record header at offset {d}: {d} trailing records discarded", .{ pos, trailing });
+                    }
+                    break;
+                },
                 .padding => {
                     const next_block = std.mem.alignForward(u64, pos + 1, BLOCK_SIZE);
                     if (next_block >= file_size) break;
@@ -585,7 +619,7 @@ pub const WalWriter = struct {
                         log.warn("WAL: corrupt record at offset {d} is followed by {d} valid records (more than one batch of {d}); refusing to start", .{ pos, trailing, batch_size });
                         return error.WalCorrupt;
                     }
-                    log.warn("WAL: truncating torn tail at offset {d}: {d} bytes, {d} unacknowledged records discarded", .{ pos, file_size - pos, trailing });
+                    log.warn("WAL: truncating torn tail at offset {d}: {d} bytes, {d} trailing records discarded", .{ pos, file_size - pos, trailing });
                     break;
                 },
             }
@@ -620,6 +654,9 @@ pub const WalWriter = struct {
         var seq = last_seq;
         var pos = std.mem.alignForward(u64, bad_pos + 1, BLOCK_SIZE);
 
+        // Zero blocks are skipped too, not taken as the end: a lost run of blocks reads as zeros
+        // just like the fallocated tail. Probing to the end of the file is one header read per
+        // block, about 16k reads for the 64 MiB preallocation.
         while (pos + HEADER_SIZE <= file_size and count <= limit) {
             switch (try readRecord(fd, pos, file_size, seq, data_buf, allocator)) {
                 .valid => |record| {
@@ -627,8 +664,7 @@ pub const WalWriter = struct {
                     seq = record.sequence;
                     pos = record.end;
                 },
-                .preallocated => break,
-                .padding, .invalid => pos = std.mem.alignForward(u64, pos + 1, BLOCK_SIZE),
+                .preallocated, .padding, .invalid => pos = std.mem.alignForward(u64, pos + 1, BLOCK_SIZE),
             }
         }
 
@@ -1194,4 +1230,198 @@ test "valid records more than a batch beyond a corrupt record refuse recovery wi
     }
 
     try std.testing.expectError(error.WalCorrupt, WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false));
+}
+
+// Swap `fd` for a read-only `/dev/null` so the next write through it fails with EBADF, the way
+// a storage fault would; `restoreFd` puts the real file back.
+fn breakFd(fd: sys.fd_t) sys.fd_t {
+    const linux = std.os.linux;
+    const saved: sys.fd_t = @intCast(linux.dup(fd));
+    const read_only: sys.fd_t = @intCast(linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0));
+    _ = linux.dup2(read_only, fd);
+    _ = linux.close(read_only);
+    return saved;
+}
+
+fn restoreFd(fd: sys.fd_t, saved: sys.fd_t) void {
+    const linux = std.os.linux;
+    _ = linux.dup2(saved, fd);
+    _ = linux.close(saved);
+}
+
+test "a failed flush stays failed: a later batch never makes the lost sequence durable" {
+    // Goal: once a batch fails, no later write may raise the durable watermark past it.
+    // Method: fail the sync of batch A by breaking the fd, restore the fd, try to write batch B,
+    // then wait for A's last sequence and check the published watermark, for both I/O modes.
+    for ([_]bool{ true, false }) |direct| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir);
+
+        var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, direct);
+        defer writer.deinit();
+
+        _ = try writer.append(test_op, "batch-a-1");
+        const lost = try writer.append(test_op, "batch-a-2");
+        const saved = breakFd(writer.file.handle);
+        const failed = writer.sync();
+        restoreFd(writer.file.handle, saved);
+        try std.testing.expectError(error.BadFileDescriptor, failed);
+
+        _ = writer.append(test_op, "batch-b-3") catch {};
+        writer.sync() catch {};
+
+        try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
+        try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
+        try std.testing.expect(writer.flushFailedPublished());
+    }
+}
+
+test "the flusher writes nothing once a flush has failed" {
+    // Goal: the background flusher must not write or acknowledge anything after a failure.
+    // Method: fail a sync by breaking the fd, restore the fd, start the flusher, append again,
+    // give the flusher time to run, then check both sequences fail and the file stays empty.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, false);
+    defer writer.deinit();
+
+    const lost = try writer.append(test_op, "lost");
+    const saved = breakFd(writer.file.handle);
+    const failed = writer.sync();
+    restoreFd(writer.file.handle, saved);
+    try std.testing.expectError(error.BadFileDescriptor, failed);
+
+    try writer.startFlusher();
+    const later = writer.append(test_op, "later") catch lost + 1;
+    sleepMs(50);
+
+    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(lost));
+    try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(later));
+    try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
+    try std.testing.expectEqual(@as(u64, 0), try writer.file.length(std.testing.io));
+}
+
+fn writeOffsetLocked(writer: *WalWriter) u64 {
+    writer.lock.lockUncancelable(writer.io);
+    defer writer.lock.unlock(writer.io);
+    return writer.write_offset;
+}
+
+test "records queued behind a failed batch are never written or acknowledged" {
+    // Goal: records appended while a failing batch was in flight sit in `front` after the
+    // failure; no path (sync, the flusher loop, the flusher's final drain, markDurable) may
+    // write them after the hole or raise the watermark over them. Method: queue two records,
+    // mark the flush failed as the in-flight batch's failure would, then drive each path and
+    // check the write offset and the published watermark, for both I/O modes.
+    for ([_]bool{ true, false }) |direct| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir);
+
+        var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 1000, 0, direct);
+        defer writer.deinit();
+        const offset_start = writeOffsetLocked(&writer);
+
+        _ = try writer.append(test_op, "queued-1");
+        const queued = try writer.append(test_op, "queued-2");
+        writer.lock.lockUncancelable(writer.io);
+        writer.fsync_failed = true;
+        writer.lock.unlock(writer.io);
+
+        try std.testing.expectError(error.WalFlushFailed, writer.sync());
+        try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
+
+        try writer.startFlusher();
+        sleepMs(50);
+        try std.testing.expectEqual(offset_start, writeOffsetLocked(&writer));
+
+        writer.lock.lockUncancelable(writer.io);
+        writer.markDurable(queued);
+        writer.lock.unlock(writer.io);
+        try std.testing.expectEqual(@as(u64, 0), writer.durableSeqPublished());
+        try std.testing.expectError(error.WalFlushFailed, writer.awaitDurable(queued));
+
+        // The queued records are dropped by hand: `deinit`'s final flush would refuse them
+        // through the same guard `sync` just proved, and log that refusal as an error.
+        writer.lock.lockUncancelable(writer.io);
+        writer.front.clearRetainingCapacity();
+        writer.lock.unlock(writer.io);
+    }
+}
+
+test "a zeroed record header followed by more than a batch of valid records refuses recovery" {
+    // Goal: a lost run of blocks that reads as zeros must not silently truncate acknowledged
+    // records written after it, however many blocks it spans. Method: zero the first header,
+    // leave one or three blocks of zeros, put six valid records after them, and open with a
+    // batch size of four.
+    for ([_]u64{ 1, 3 }) |gap_blocks| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(dir);
+
+        {
+            const file = try tmp.dir.createFile(std.testing.io, "wal.bin", .{ .read = true });
+            defer file.close(std.testing.io);
+            const zeros: [BLOCK_SIZE]u8 = @splat(0);
+            var block: u64 = 0;
+            while (block < gap_blocks) : (block += 1) try file.writePositionalAll(std.testing.io, &zeros, block * BLOCK_SIZE);
+            var offset: u64 = gap_blocks * BLOCK_SIZE;
+            var sequence: u64 = 1;
+            while (sequence <= 6) : (sequence += 1) offset = try writeValidRecord(file, offset, sequence, "acked");
+        }
+
+        try std.testing.expectError(error.WalCorrupt, WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false));
+    }
+}
+
+test "append refuses a record larger than recovery accepts, before taking a sequence" {
+    // Goal: append must never acknowledge a record that the open-time scan would call corrupt.
+    // Method: append one byte over the recovery bound, then a normal record, and check the
+    // oversized one failed without consuming a sequence.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    const oversized = try std.testing.allocator.alloc(u8, WalWriter.MAX_RECOVERY_DATA_LEN + 1);
+    defer std.testing.allocator.free(oversized);
+    @memset(oversized, 'b');
+
+    var writer = try WalWriter.init(std.testing.io, std.testing.allocator, dir, 4, 0, false);
+    defer writer.deinit();
+    try std.testing.expectError(error.RecordTooLarge, writer.append(test_op, oversized));
+    try std.testing.expectEqual(@as(u64, 1), try writer.append(test_op, "after"));
+}
+
+test "init returns an error when no descriptor is left for the direct-I/O reopen" {
+    // Goal: running out of file descriptors while opening the WAL is an operating error, so it
+    // must come back as an error, not reach unreachable. Method: cap RLIMIT_NOFILE so the scan
+    // descriptor is the last one available, then open the WAL with direct I/O.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+
+    const linux = std.os.linux;
+    const probe: sys.fd_t = @intCast(linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0));
+    _ = linux.close(probe);
+    const limits = try std.posix.getrlimit(.NOFILE);
+    try std.posix.setrlimit(.NOFILE, .{ .cur = @intCast(probe + 1), .max = limits.max });
+    const result = WalWriter.init(std.testing.io, std.testing.allocator, dir, 32, 0, true);
+    std.posix.setrlimit(.NOFILE, limits) catch {};
+
+    if (result) |opened| {
+        var writer = opened;
+        writer.deinit();
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.ProcessFdQuotaExceeded, err);
+    }
 }

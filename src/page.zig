@@ -89,6 +89,22 @@ pub fn initInternal(p: *Page, pid: PageId) void {
     p.header.checksum = 0;
 }
 
+/// Whether a page read from disk is structurally sound: a known type, a slot array inside the
+/// body and below the free-space offset, and every key and value inside the body. The tree
+/// code indexes the body with these numbers directly, so a page that fails here would read
+/// past its frame or panic. A CRC only catches accidental damage; this catches the rest.
+pub fn isStructurallyValid(p: *const Page) bool {
+    if (p.header.page_type > @intFromEnum(PageType.free)) return false;
+    if (p.header.free_space_offset > BODY_SIZE) return false;
+    if (p.header.key_count > BODY_SIZE / @sizeOf(SlotEntry)) return false;
+    if (p.header.key_count * @sizeOf(SlotEntry) > p.header.free_space_offset) return false;
+    for (getSlots(p)) |slot| {
+        if (@as(u64, slot.key_offset) + slot.key_len > BODY_SIZE) return false;
+        if (@as(u64, slot.value_offset) + slot.value_len > BODY_SIZE) return false;
+    }
+    return true;
+}
+
 pub fn computeChecksum(p: *const Page) u32 {
     const bytes = std.mem.asBytes(p);
     const checksum_offset = @offsetOf(PageHeader, "checksum");
@@ -230,4 +246,32 @@ test "checksum round-trip" {
 
     pg.body[0] ^= 0xFF;
     try std.testing.expect(!verifyChecksum(&pg));
+}
+
+test "structural validation accepts sound pages and rejects slots that leave the body" {
+    // Goal: every page shape the store writes passes, and each kind of out-of-range number
+    // fails. Method: validate a zero page, a leaf with entries, then corrupt one field at a time.
+    var pg: Page = std.mem.zeroes(Page);
+    try std.testing.expect(isStructurallyValid(&pg));
+
+    initLeaf(&pg, 1);
+    try insertEntry(&pg, "alpha", "1", 0);
+    try insertEntry(&pg, "beta", "2", 1);
+    try std.testing.expect(isStructurallyValid(&pg));
+
+    var bad = pg;
+    getSlotsMut(&bad)[0].value_offset = 0xFFFF_0000;
+    try std.testing.expect(!isStructurallyValid(&bad));
+    bad = pg;
+    getSlotsMut(&bad)[1].key_len = 60000;
+    try std.testing.expect(!isStructurallyValid(&bad));
+    bad = pg;
+    bad.header.key_count = 0x0FFF_FFFF;
+    try std.testing.expect(!isStructurallyValid(&bad));
+    bad = pg;
+    bad.header.free_space_offset = BODY_SIZE + 1;
+    try std.testing.expect(!isStructurallyValid(&bad));
+    bad = pg;
+    bad.header.page_type = 9;
+    try std.testing.expect(!isStructurallyValid(&bad));
 }

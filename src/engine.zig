@@ -25,6 +25,7 @@ const wal_replay = @import("wal_replay.zig");
 const snapshot = @import("snapshot.zig");
 const replication = @import("replication.zig");
 const commit = @import("commit.zig");
+const btree_mod = @import("btree/btree.zig");
 const TimedCondition = @import("timed_condition.zig").TimedCondition;
 
 /// The paged B+Tree backing one index (point ops + range scans over byte keys/values).
@@ -147,6 +148,15 @@ fn StructOf(comptime layout: std.builtin.Type.ContainerLayout, comptime fields: 
     return @Struct(layout, null, &frozen_names, &frozen_types, &@splat(.{}));
 }
 
+/// The page count of a `cache_size_mb` budget. Computed in u64 because the megabyte count is
+/// operator input: 4096 MB already overflows u32 bytes. A budget whose frame count does not fit
+/// the cache's u32 counters is refused rather than truncated.
+fn cachePageCount(cache_size_mb: u32) error{CacheSizeTooLarge}!u32 {
+    const pages = @divExact(@as(u64, cache_size_mb) * 1024 * 1024, page.PAGE_SIZE);
+    if (pages > std.math.maxInt(u32)) return error.CacheSizeTooLarge;
+    return @intCast(pages);
+}
+
 fn headerPrefixSize(comptime s: Schema) usize {
     comptime {
         var size: usize = 4 * @sizeOf(u32) + 3 * @sizeOf(u64);
@@ -164,7 +174,7 @@ fn HeaderType(comptime s: Schema) type {
             structField("magic", u32),
             structField("format_version", u32),
             structField("page_size", u32),
-            structField("_pad", u32),
+            structField("pages_ahead_of_seq", u32),
             structField("free_list_head", u64),
             structField("page_count", u64),
             structField("seq", u64),
@@ -266,7 +276,11 @@ pub const Worker = struct {
 /// Durability model: a WAL append is acknowledged after `fdatasync`; tree pages are written
 /// only by `checkpoint`/`flushPages` through `PageCache.checkpoint` (journal, then in place),
 /// never by eviction; `header.seq` records the WAL sequence up to which every entry is fully
-/// contained in the on-disk tree, and `checkpoint` truncates the WAL to that point.
+/// contained in the on-disk tree, and `checkpoint` truncates the WAL to that point. The
+/// pressure valve (`flushPages`) also writes pages, without moving `header.seq`, so those pages
+/// may already hold the effects of entries above it; the header's `pages_ahead_of_seq` is then
+/// nonzero until the next full checkpoint. No page is written before the WAL records whose
+/// effects it carries are durable.
 ///
 /// Lock order, everywhere in the engine: `mt_drain_mutex` → `apply_mutex`. A consumer's
 /// `apply_fn`/`apply_entry` runs under `apply_mutex` and must therefore never call
@@ -384,7 +398,7 @@ pub fn Engine(comptime s: Schema) type {
                 try file_header.validate(header, s.magic, s.format_version);
             }
 
-            const cache_pages = (config.cache_size_mb * 1024 * 1024) / page.PAGE_SIZE;
+            const cache_pages = try cachePageCount(config.cache_size_mb);
             var cache = try page_cache.PageCache.init(io, allocator, file, cache_pages);
             errdefer cache.deinit();
 
@@ -448,11 +462,9 @@ pub fn Engine(comptime s: Schema) type {
                 @field(self.trees, idx.name).cache = &self.cache;
                 @field(self.trees, idx.name).free_list = &self.free_list;
             }
-            if (self.wal_writer) |*w| {
-                w.startFlusher() catch |err| {
-                    log.warn("WAL flusher start failed: {}", .{err});
-                };
-            }
+            // Without the flusher nothing makes an append durable before the next checkpoint, so
+            // every commit would stall; refuse to open instead.
+            if (self.wal_writer) |*w| try w.startFlusher();
 
             return self;
         }
@@ -645,6 +657,10 @@ pub fn Engine(comptime s: Schema) type {
         }
 
         fn persistLocked(self: *Store, durable_seq: u64) !void {
+            // Write-ahead: a page must not reach disk carrying the effect of a WAL record that
+            // is not durable yet, or a crash leaves an effect that no record explains.
+            if (self.wal_writer) |*w| try w.awaitDurable(self.last_applied_seq);
+
             const previous_seq = self.header.seq;
             errdefer self.header.seq = previous_seq;
             const header_bytes = self.serializeHeaderLocked(durable_seq);
@@ -666,6 +682,9 @@ pub fn Engine(comptime s: Schema) type {
             self.header.page_count = self.cache.page_count;
             self.cache.alloc_lock.unlock(self.io);
             self.header.seq = durable_seq;
+            // Pages written now hold every applied entry; when that is more than `durable_seq`
+            // covers, replay will re-apply entries whose effects are already on disk.
+            self.header.pages_ahead_of_seq = @intFromBool(self.last_applied_seq > durable_seq);
 
             return file_header.serialize(self.header);
         }
@@ -728,6 +747,13 @@ pub fn Engine(comptime s: Schema) type {
         /// the WAL; then `on_replayed(ctx)` runs; and if the store opened empty, `bootstrap(ctx)`
         /// runs. A failed checkpoint fails recovery. The engine imports no application module —
         /// decoding and applying an entry lives entirely inside `apply_entry`.
+        ///
+        /// `apply_entry` must be idempotent over pages a pressure flush already wrote: when
+        /// `header.pages_ahead_of_seq` is nonzero at open, some replayed entries are already in
+        /// the pages. Tree inserts and deletes are idempotent; a counter delta is not, so an
+        /// application that keeps one must read the flag before `recover` and recount after it.
+        /// Replay refuses a WAL whose first entry above `header.seq` does not follow it
+        /// (`error.WalGap`): such a WAL belongs to a different `store.dat`.
         pub fn recover(self: *Store, ctx: *anyopaque, hooks: struct {
             apply_entry: *const fn (ctx: *anyopaque, entry: ReplayEntry) anyerror!void,
             on_replayed: *const fn (ctx: *anyopaque) anyerror!void,
@@ -1352,7 +1378,7 @@ test "header layout is byte-stable" {
     try std.testing.expectEqual(@as(usize, 0), @offsetOf(Header, "magic"));
     try std.testing.expectEqual(@as(usize, 4), @offsetOf(Header, "format_version"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Header, "page_size"));
-    try std.testing.expectEqual(@as(usize, 12), @offsetOf(Header, "_pad"));
+    try std.testing.expectEqual(@as(usize, 12), @offsetOf(Header, "pages_ahead_of_seq"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(Header, "free_list_head"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(Header, "page_count"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(Header, "seq"));
@@ -1618,7 +1644,7 @@ test "recover truncates the WAL after its post-replay checkpoint" {
     try expectKeyPresent(store, 5, true);
 }
 
-test "range scan returns a key longer than 256 bytes intact because insert accepts any key up to BODY_SIZE" {
+test "range scan returns a key of the maximum length intact and insert refuses a longer one" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1626,19 +1652,27 @@ test "range scan returns a key longer than 256 bytes intact because insert accep
     const store = try openTestStore(allocator, &tmp);
     defer closeTestStore(store);
 
-    var long_key: [406]u8 = undefined;
+    var long_key: [btree_mod.MAX_KEY_LEN + 1]u8 = undefined;
     @memset(&long_key, 'k');
     try store.tree("by_slug").insert("a", "short");
-    try store.tree("by_slug").insert(&long_key, "long");
+    try std.testing.expectError(error.KeyTooLarge, store.tree("by_slug").insert(&long_key, "long"));
+    try store.tree("by_slug").insert(long_key[0..btree_mod.MAX_KEY_LEN], "long");
 
     var iter = try store.tree("by_slug").rangeScan("a", null);
     defer iter.deinit();
     const first = (try iter.next()).?;
     try std.testing.expectEqualSlices(u8, "a", first.key);
     const second = (try iter.next()).?;
-    try std.testing.expectEqualSlices(u8, &long_key, second.key);
+    try std.testing.expectEqualSlices(u8, long_key[0..btree_mod.MAX_KEY_LEN], second.key);
     try std.testing.expectEqualSlices(u8, "long", second.value);
     try std.testing.expectEqual(@as(?@TypeOf(first), null), try iter.next());
+}
+
+// `MemTable.put` refuses a row its tree cannot hold, so a failing drain is staged by placing the
+// row in its shard directly, hashed the way `MemTable.getShard` hashes.
+fn stageUndrainableRow(mt: *MemTable, key: []const u8, value: []const u8) !void {
+    const shard = &mt.shards[std.hash.Wyhash.hash(0, key) % MEMTABLE_SHARDS];
+    try shard.front.map.put(key, .{ .value = value, .tombstone = false });
 }
 
 test "a drain that fails midway keeps the newest value visible and the retry drains it" {
@@ -1654,7 +1688,8 @@ test "a drain that fails midway keeps the newest value visible and the retry dra
     @memset(oversized, 'o');
 
     try store.memtable("by_id").put(&codec.encodeU64(1), "one");
-    try store.memtable("by_id").put(&codec.encodeU64(2), oversized);
+    const undrainable_key = codec.encodeU64(2);
+    try stageUndrainableRow(store.memtable("by_id"), &undrainable_key, oversized);
     try std.testing.expectError(error.ValueTooLarge, store.drainMemtables());
 
     try std.testing.expectEqualSlices(u8, "one", store.memtable("by_id").get(&codec.encodeU64(1)).found);
@@ -1667,4 +1702,144 @@ test "a drain that fails midway keeps the newest value visible and the retry dra
     try std.testing.expectEqualSlices(u8, "one", (try store.tree("by_id").search(&codec.encodeU64(1), &buf)).?);
     try std.testing.expectEqualSlices(u8, "two", (try store.tree("by_id").search(&codec.encodeU64(2), &buf)).?);
     try std.testing.expect(store.memtable("by_id").get(&codec.encodeU64(2)) == .not_found);
+}
+
+test "recover refuses an older store.dat beside a newer WAL instead of replaying across the gap" {
+    // Goal: a restored backup of store.dat must not silently absorb a WAL tail that does not
+    // continue it. Method: copy store.dat at sequence 2, commit and checkpoint 3..4, commit 5..6
+    // and crash, put the copy back, and recover.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const store = try openTestStore(allocator, &tmp);
+        _ = try commitKey(store, 1);
+        _ = try commitKey(store, 2);
+        _ = try store.checkpoint();
+        try tmp.dir.copyFile("store.dat", tmp.dir, "backup.dat", std.testing.io, .{});
+        _ = try commitKey(store, 3);
+        _ = try commitKey(store, 4);
+        _ = try store.checkpoint();
+        _ = try commitKey(store, 5);
+        _ = try commitKey(store, 6);
+        crashClose(store);
+    }
+    try tmp.dir.rename("backup.dat", tmp.dir, "store.dat", std.testing.io);
+
+    // The replay `recover` runs, called directly so the refusal is not also logged as an error.
+    const store = try openTestStore(allocator, &tmp);
+    defer crashClose(store);
+    try std.testing.expectEqual(@as(u64, 2), store.header.seq);
+    var applier = CountingApplier{};
+    const replayed = wal_replay.replayWal(std.testing.io, store.config.data_dir, store.header.seq, &applier);
+    try std.testing.expectError(error.WalGap, replayed);
+    try std.testing.expectEqual(@as(usize, 0), applier.count);
+}
+
+test "a pressure flush marks the header so replay over its pages can be detected" {
+    // Goal: after a pressure flush and a crash, the store must say that pages already hold
+    // entries above header.seq, so an application with non-idempotent replay can recount.
+    // Method: commit three entries, pull the valve, crash, reopen and read the flag; recover,
+    // close cleanly, reopen and check the full checkpoint cleared it.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        const store = try openTestStore(allocator, &tmp);
+        _ = try commitKey(store, 1);
+        _ = try commitKey(store, 2);
+        _ = try commitKey(store, 3);
+        try store.flushPages();
+        crashClose(store);
+    }
+    {
+        const store = try openTestStore(allocator, &tmp);
+        defer closeTestStore(store);
+        try std.testing.expectEqual(@as(u64, 0), store.header.seq);
+        try std.testing.expectEqual(@as(u32, 1), store.header.pages_ahead_of_seq);
+        try store.recover(store, .{ .apply_entry = replayTestRecord, .on_replayed = noopHook, .bootstrap = noopHook });
+    }
+    {
+        const store = try openTestStore(allocator, &tmp);
+        defer closeTestStore(store);
+        try std.testing.expectEqual(@as(u64, 3), store.header.seq);
+        try std.testing.expectEqual(@as(u32, 0), store.header.pages_ahead_of_seq);
+    }
+}
+
+test "a pressure flush waits for the WAL and writes no page whose record is not durable" {
+    // Goal: pages carrying an entry's effect may reach disk only after the entry's WAL record.
+    // Method: stop the flusher, commit without waiting so the record stays in memory, mark the
+    // WAL failed as a failing flush of that record would, then pull the valve: it must refuse
+    // instead of writing the applied page.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const store = try openTestStore(allocator, &tmp);
+    defer crashClose(store);
+    const w = &store.wal_writer.?;
+    w.shutdown.store(true, .release);
+    w.flush_cond.signal(std.testing.io);
+    w.flusher_thread.?.join();
+    w.flusher_thread = null;
+
+    try commitKeyUnawaited(store, 1, "not durable");
+    {
+        w.lock.lockUncancelable(std.testing.io);
+        defer w.lock.unlock(std.testing.io);
+        try std.testing.expect(w.last_durable_seq < store.last_applied_seq);
+        w.fsync_failed = true;
+        w.flush_failed_pub.store(true, .release);
+    }
+    try std.testing.expectError(error.WalFlushFailed, store.flushPages());
+    w.front.clearRetainingCapacity();
+}
+
+test "cache sizes of 4096 MB and more are computed without overflow, and absurd ones refused" {
+    // Goal: an operator's cache size must yield a page count or an error, never a panic.
+    // Method: compute the page count at and above the old u32 overflow point and at the maximum,
+    // then open a store with the maximum so the check is proven on the path `init` takes.
+    try std.testing.expectEqual(@as(u32, 262_144), try cachePageCount(4096));
+    try std.testing.expectEqual(@as(u32, 1_048_576), try cachePageCount(16 * 1024));
+    try std.testing.expectError(error.CacheSizeTooLarge, cachePageCount(std.math.maxInt(u32)));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const too_large = openTestStoreSized(std.testing.allocator, &tmp, std.math.maxInt(u32));
+    try std.testing.expectError(error.CacheSizeTooLarge, too_large);
+}
+
+fn mappedBytes() !u64 {
+    const file = try Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/statm", .{});
+    defer file.close(std.testing.io);
+    var buffer: [128]u8 = undefined;
+    const length = try file.readPositionalAll(std.testing.io, &buffer, 0);
+    var fields = std.mem.tokenizeScalar(u8, buffer[0..length], ' ');
+    const pages = try std.fmt.parseInt(u64, fields.next() orelse return error.BadStatm, 10);
+    return pages * std.heap.pageSize();
+}
+
+test "init fails when the WAL flusher thread cannot start" {
+    // Goal: a store whose flusher cannot run must not open, because every commit would then
+    // wait for the next checkpoint. Method: cap the address space a few MiB above what is mapped
+    // now, enough for the store but not for the flusher's 16 MiB stack, and open a store.
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const limits = try std.posix.getrlimit(.AS);
+    const capped = (try mappedBytes()) + 12 * 1024 * 1024;
+    try std.posix.setrlimit(.AS, .{ .cur = capped, .max = limits.max });
+    const result = openTestStoreSized(allocator, &tmp, 1);
+    std.posix.setrlimit(.AS, limits) catch {};
+
+    if (result) |store| {
+        closeTestStore(store);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err != error.TestUnexpectedResult);
+    }
 }

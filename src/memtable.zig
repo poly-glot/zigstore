@@ -1,4 +1,5 @@
 const std = @import("std");
+const btree = @import("btree/btree.zig");
 
 const log = std.log.scoped(.memtable);
 
@@ -68,6 +69,7 @@ pub const MemTable = struct {
     }
 
     pub fn put(self: *MemTable, key: []const u8, value: []const u8) !void {
+        try checkDrainable(key, value);
         const shard = self.getShard(key);
         shard.lock.lockUncancelable(self.io);
         defer shard.lock.unlock(self.io);
@@ -89,6 +91,7 @@ pub const MemTable = struct {
     }
 
     pub fn putIfAbsent(self: *MemTable, key: []const u8, value: []const u8) !bool {
+        try checkDrainable(key, value);
         const shard = self.getShard(key);
         shard.lock.lockUncancelable(self.io);
         defer shard.lock.unlock(self.io);
@@ -139,6 +142,13 @@ pub const MemTable = struct {
 
     pub fn resetShardBackLocked(self: *MemTable, i: usize) void {
         self.shards[i].back.reset();
+    }
+
+    /// A row the backing tree would refuse must be refused here, at the write: accepted, it
+    /// would fail every later drain and checkpoint instead, and the WAL would grow without end.
+    fn checkDrainable(key: []const u8, value: []const u8) error{ KeyTooLarge, ValueTooLarge }!void {
+        if (key.len > btree.MAX_KEY_LEN) return error.KeyTooLarge;
+        if (value.len > btree.MAX_VALUE_LEN) return error.ValueTooLarge;
     }
 
     fn getShard(self: *MemTable, key: []const u8) *Shard {
@@ -330,4 +340,22 @@ test "a drain that fails midway keeps the newest value visible and the retry dra
     for (0..NUM_SHARDS) |i| mt.resetShardBackLocked(i);
     mt.unlockAll();
     try std.testing.expect(mt.get("k") == .not_found);
+}
+
+test "MemTable refuses a row its backing tree could not hold" {
+    // Goal: a key or value over the tree's limits fails at the write, not at a later drain.
+    // Method: put and putIfAbsent one byte over each limit, then exactly at both limits.
+    var mt = MemTable.init(std.testing.io, std.testing.allocator);
+    defer mt.deinit();
+
+    const long_key: [btree.MAX_KEY_LEN + 1]u8 = @splat('k');
+    const long_value: [btree.MAX_VALUE_LEN + 1]u8 = @splat('v');
+    try std.testing.expectError(error.KeyTooLarge, mt.put(&long_key, "v"));
+    try std.testing.expectError(error.ValueTooLarge, mt.put("k", &long_value));
+    try std.testing.expectError(error.KeyTooLarge, mt.putIfAbsent(&long_key, "v"));
+    try std.testing.expectError(error.ValueTooLarge, mt.putIfAbsent("k", &long_value));
+    try std.testing.expectEqual(@as(u32, 0), mt.count());
+
+    try mt.put(long_key[0..btree.MAX_KEY_LEN], long_value[0..btree.MAX_VALUE_LEN]);
+    try std.testing.expectEqual(@as(u32, 1), mt.count());
 }

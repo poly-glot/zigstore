@@ -8,9 +8,25 @@ const INVALID_PAGE = page.INVALID_PAGE;
 const SlotEntry = page.SlotEntry;
 const Page = page.Page;
 
-const MAX_DEPTH = 32;
+/// The deepest a tree can be. With keys bounded by MAX_KEY_LEN an internal page holds dozens of
+/// children, so a real tree never comes near this; a descent that does has met a cycle.
+pub const MAX_DEPTH = 32;
 
 pub const MAX_ENTRIES_PER_PAGE = page.BODY_SIZE / @sizeOf(page.SlotEntry);
+
+/// The longest key `insert` accepts. A split promotes a key into the parent through a buffer of
+/// this length, so a longer key could make a split fail after it had already rewritten a page.
+pub const MAX_KEY_LEN: u32 = 256;
+
+/// The longest value `insert` accepts. A leaf split balances bytes, so one half can exceed the
+/// other by up to one entry; when no entry is larger than a third of a page both halves always
+/// fit. An insert or update can then never fail for want of a valid split, which is what lets
+/// an update remove the old entry before placing the new one.
+pub const MAX_VALUE_LEN: u32 = page.BODY_SIZE / 3 - @sizeOf(page.SlotEntry) - MAX_KEY_LEN;
+
+comptime {
+    if (MAX_VALUE_LEN < 4096) @compileError("MAX_VALUE_LEN must admit a 4 KiB record");
+}
 
 pub const SPLIT_BUF_SIZE = page.PAGE_SIZE * 2;
 
@@ -90,6 +106,10 @@ pub const RangeScanIterator = struct {
     current_slot: u32,
     end_key: ?[]const u8,
     lock: ?*std.Io.RwLock = null,
+    /// Sibling hops allowed before the chain is declared a cycle: the tree's pages cannot change
+    /// while the scan holds its shared lock, so more hops than pages in the file means a loop.
+    hops_max: u64 = std.math.maxInt(u64),
+    hops: u64 = 0,
 
     key_buf: [page.PAGE_SIZE]u8 = undefined,
     val_buf: [page.PAGE_SIZE]u8 = undefined,
@@ -118,6 +138,11 @@ pub const RangeScanIterator = struct {
             if (self.current_slot >= pg.header.key_count) {
                 const sibling = pg.header.right_sibling;
                 self.cache.unpinPage(self.current_page);
+                self.hops += 1;
+                if (self.hops > self.hops_max) {
+                    self.current_page = INVALID_PAGE;
+                    return BTreeError.Corrupted;
+                }
                 self.current_page = sibling;
                 self.current_slot = 0;
                 continue;
