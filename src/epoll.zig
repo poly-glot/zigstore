@@ -311,6 +311,7 @@ pub const EpollServer = struct {
         const bp = self.acquireBuffer() orelse {
             log.warn("Buffer pool exhausted, rejecting fd={d} (pool={d})", .{ client_fd, self.buf_pool_size });
             sys.close(client_fd);
+            self.returnSlot(slot_idx);
             return;
         };
 
@@ -325,6 +326,7 @@ pub const EpollServer = struct {
             sys.close(client_fd);
             self.releaseBuffer(bp);
             slot.reset();
+            self.returnSlot(slot_idx);
             return;
         };
 
@@ -338,6 +340,7 @@ pub const EpollServer = struct {
             _ = self.fd_to_slot.remove(client_fd);
             self.releaseBuffer(bp);
             slot.reset();
+            self.returnSlot(slot_idx);
         };
     }
 
@@ -745,4 +748,63 @@ test "handleEvent still reaps an owned slot whose connection went inactive" {
 
     try std.testing.expect(!server.fd_to_slot.contains(fd));
     try std.testing.expect(!fdIsOpen(fd));
+}
+
+fn listenPort(server: *EpollServer) u16 {
+    var addr: sys.sockaddr.in = undefined;
+    var len: sys.socklen_t = @sizeOf(sys.sockaddr.in);
+    _ = std.os.linux.getsockname(server.listen_fd, @ptrCast(&addr), &len);
+    return std.mem.bigToNative(u16, addr.port);
+}
+
+fn connectLoopback(port: u16) !sys.fd_t {
+    const fd = try sys.socket(sys.AF.INET, sys.SOCK.STREAM | sys.SOCK.CLOEXEC, 0);
+    errdefer sys.close(fd);
+    const addr = sys.sockaddr.in{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+    const rc = std.os.linux.connect(fd, @ptrCast(&addr), @sizeOf(sys.sockaddr.in));
+    if (std.os.linux.errno(rc) != .SUCCESS) return error.ConnectFailed;
+    return fd;
+}
+
+test "a connection refused for an exhausted buffer pool gives its slot back" {
+    const server = try plainTestServer();
+    defer server.destroy();
+    const port = listenPort(server);
+
+    var clients: [BUFFER_POOL_SIZE + 100]sys.fd_t = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |fd| sys.close(fd);
+
+    for (0..server.buf_pool_size) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+    server.acceptConnection();
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+    const slots_with_pool_full = server.free_slot_count;
+
+    for (0..100) |_| {
+        clients[opened] = try connectLoopback(port);
+        opened += 1;
+    }
+    server.acceptConnection();
+
+    try std.testing.expectEqual(slots_with_pool_full, server.free_slot_count);
+    try std.testing.expectEqual(@as(u32, 0), server.free_count);
+}
+
+test "a connection epoll refuses gives its slot and buffer back" {
+    const server = try plainTestServer();
+    defer server.destroy();
+
+    const not_pollable = try sys.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    const slots_before = server.free_slot_count;
+    const buffers_before = server.free_count;
+
+    const free = server.findFreeSlot().?;
+    server.setupConnection(not_pollable, free.conn, free.idx);
+
+    try std.testing.expectEqual(slots_before, server.free_slot_count);
+    try std.testing.expectEqual(buffers_before, server.free_count);
+    try std.testing.expect(!server.fd_to_slot.contains(not_pollable));
 }
