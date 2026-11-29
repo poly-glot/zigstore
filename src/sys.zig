@@ -276,16 +276,26 @@ pub fn release(memory: []align(RESERVE_ALIGNMENT) u8) void {
     _ = linux.munmap(memory.ptr, memory.len);
 }
 
-/// Drop the contents of `memory`, which must come from `reserve` and start on an OS page:
-/// it reads as zeroes afterwards and costs no resident memory until it is touched again.
-/// Where the kernel refuses to drop the pages (locked memory), they are zeroed in place.
-pub fn discard(memory: []u8) void {
-    const rc = linux.madvise(memory.ptr, memory.len, linux.MADV.DONTNEED);
-    if (linux.errno(rc) != .SUCCESS) @memset(memory, 0);
+/// Keep the kernel from backing `memory` with transparent huge pages, so that touching a
+/// byte commits one OS page and `discard` gives back exactly the pages it covers. Advisory:
+/// a kernel without huge pages refuses, and nothing is lost.
+pub fn disableHugePages(memory: []align(RESERVE_ALIGNMENT) u8) void {
+    _ = linux.madvise(memory.ptr, memory.len, linux.MADV.NOHUGEPAGE);
 }
 
-/// The most that touching one byte commits when the kernel backs a mapping with huge pages.
-pub const HUGE_PAGE_SIZE_MAX = 2 * 1024 * 1024;
+/// Drop the contents of `memory`, which must come from `reserve`: it reads as zeroes
+/// afterwards. Whole OS pages are handed back to the kernel and cost no resident memory
+/// until they are touched again; a range that is not whole pages, or that the kernel refuses
+/// to drop (locked memory), is zeroed in place instead.
+pub fn discard(memory: []u8) void {
+    const os_page = std.heap.pageSize();
+    const whole_pages = std.mem.isAligned(@intFromPtr(memory.ptr), os_page) and std.mem.isAligned(memory.len, os_page);
+    if (whole_pages) {
+        const rc = linux.madvise(memory.ptr, memory.len, linux.MADV.DONTNEED);
+        if (linux.errno(rc) == .SUCCESS) return;
+    }
+    @memset(memory, 0);
+}
 
 /// How many bytes of `memory` are resident, in whole OS pages, as `mincore` reports them.
 pub fn residentBytes(memory: []align(RESERVE_ALIGNMENT) u8) Error!usize {
@@ -308,19 +318,30 @@ test "reserved memory is aligned, zero-filled and resident only where it has bee
     const memory = try reserve(64 * 1024 * 1024);
     defer release(memory);
 
+    disableHugePages(memory);
+
     try std.testing.expect(std.mem.isAligned(@intFromPtr(memory.ptr), RESERVE_ALIGNMENT));
     try std.testing.expectEqual(@as(usize, 0), try residentBytes(memory));
 
-    try std.testing.expectEqual(@as(u8, 0), memory[memory.len - 1]);
     memory[0] = 1;
-    const resident = try residentBytes(memory);
-    try std.testing.expect(resident >= 2 * std.heap.pageSize());
-    try std.testing.expect(resident <= 2 * HUGE_PAGE_SIZE_MAX);
+    try std.testing.expectEqual(std.heap.pageSize(), try residentBytes(memory));
+    try std.testing.expectEqual(@as(u8, 0), memory[memory.len - 1]);
+}
+
+test "discarding a range that is not whole pages zeroes that range and nothing beyond it" {
+    const memory = try reserve(2 * std.heap.pageSize());
+    defer release(memory);
+
+    @memset(memory, 0xAB);
+    discard(memory[0..100]);
+    try std.testing.expect(std.mem.allEqual(u8, memory[0..100], 0));
+    try std.testing.expect(std.mem.allEqual(u8, memory[100..], 0xAB));
 }
 
 test "discarded memory reads as zeroes and is no longer resident" {
-    const memory = try reserve(16 * HUGE_PAGE_SIZE_MAX);
+    const memory = try reserve(32 * 1024 * 1024);
     defer release(memory);
+    disableHugePages(memory);
 
     @memset(memory, 0xAB);
     try std.testing.expectEqual(memory.len, try residentBytes(memory));
