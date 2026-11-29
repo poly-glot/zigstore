@@ -276,6 +276,14 @@ pub fn release(memory: []align(RESERVE_ALIGNMENT) u8) void {
     _ = linux.munmap(memory.ptr, memory.len);
 }
 
+/// Drop the contents of `memory`, which must come from `reserve` and start on an OS page:
+/// it reads as zeroes afterwards and costs no resident memory until it is touched again.
+/// Where the kernel refuses to drop the pages (locked memory), they are zeroed in place.
+pub fn discard(memory: []u8) void {
+    const rc = linux.madvise(memory.ptr, memory.len, linux.MADV.DONTNEED);
+    if (linux.errno(rc) != .SUCCESS) @memset(memory, 0);
+}
+
 /// The most that touching one byte commits when the kernel backs a mapping with huge pages.
 pub const HUGE_PAGE_SIZE_MAX = 2 * 1024 * 1024;
 
@@ -308,6 +316,20 @@ test "reserved memory is aligned, zero-filled and resident only where it has bee
     const resident = try residentBytes(memory);
     try std.testing.expect(resident >= 2 * std.heap.pageSize());
     try std.testing.expect(resident <= 2 * HUGE_PAGE_SIZE_MAX);
+}
+
+test "discarded memory reads as zeroes and is no longer resident" {
+    const memory = try reserve(16 * HUGE_PAGE_SIZE_MAX);
+    defer release(memory);
+
+    @memset(memory, 0xAB);
+    try std.testing.expectEqual(memory.len, try residentBytes(memory));
+
+    const kept = std.heap.pageSize();
+    discard(memory[kept..]);
+    try std.testing.expectEqual(kept, try residentBytes(memory));
+    try std.testing.expect(std.mem.allEqual(u8, memory[0..kept], 0xAB));
+    try std.testing.expect(std.mem.allEqual(u8, memory[kept..], 0));
 }
 
 test "preadAll reads back exactly what pwriteAll wrote at the offset" {

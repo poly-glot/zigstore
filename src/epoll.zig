@@ -14,9 +14,11 @@ const MAX_ACCEPTS_PER_EVENT = 64;
 const MAX_RESPONSES_PER_WAKEUP = 16;
 const PARKED_POLL_MS: i32 = 25;
 
-/// Connection buffer pairs each reactor allocates at start-up (64 KiB request plus 256 KiB
-/// response each, so 80 MiB per reactor). Fixed per reactor, so total memory grows linearly
-/// with the reactor count; a reactor whose pool is full evicts its longest-idle connection.
+/// Connection buffer pairs each reactor reserves at start-up (64 KiB request plus 256 KiB
+/// response each, so 80 MiB of address space per reactor). A pair costs resident memory only
+/// for the pages its connection has touched, and its release hands those pages back, so a
+/// reactor pays for the connections it has open, not for the pool. Fixed per reactor; a
+/// reactor whose pool is full evicts its longest-idle connection.
 pub const BUFFER_POOL_SIZE: u16 = 256;
 
 const CONNECTION_TIMEOUT_S: i64 = 30;
@@ -90,7 +92,7 @@ pub const EpollServer = struct {
     /// Construct `count` reactors sharing `ctx` and `handler`; only the first
     /// registers the shutdown pipe with its epoll instance. None of them invokes
     /// `handler.on_shutdown`: the caller does, once every reactor has stopped.
-    /// The connection buffers are committed here, `BUFFER_POOL_SIZE` pairs per reactor.
+    /// The connection buffers are reserved here, `BUFFER_POOL_SIZE` pairs per reactor.
     pub fn createMulti(allocator: std.mem.Allocator, ctx: *anyopaque, handler: Handler, config: ServerConfig, count: u32) ![]*Self {
         const reactors = try allocator.alloc(*Self, count);
         errdefer allocator.free(reactors);
@@ -159,8 +161,9 @@ pub const EpollServer = struct {
         try sys.epollCtl(epoll_fd, sys.EPOLL.CTL_ADD, doorbell_fd, &doorbell_event);
 
         const buf_pool_size: u32 = BUFFER_POOL_SIZE;
-        const buffer_pairs = try allocator.alloc(connection.BufferPair, buf_pool_size);
-        errdefer allocator.free(buffer_pairs);
+        const buffer_bytes = try sys.reserve(buf_pool_size * @sizeOf(connection.BufferPair));
+        errdefer sys.release(buffer_bytes);
+        const buffer_pairs: []connection.BufferPair = std.mem.bytesAsSlice(connection.BufferPair, buffer_bytes);
         const buf_free_stack = try allocator.alloc(u16, buf_pool_size);
         errdefer allocator.free(buf_free_stack);
 
@@ -232,7 +235,7 @@ pub const EpollServer = struct {
         const allocator = self.allocator;
         allocator.free(self.free_slot_stack);
         allocator.free(self.free_stack);
-        allocator.free(self.buffer_pairs);
+        sys.release(self.bufferBytes());
         allocator.destroy(self);
     }
 
@@ -621,6 +624,10 @@ pub const EpollServer = struct {
         self.free_slot_count += 1;
     }
 
+    fn bufferBytes(self: *Self) []align(sys.RESERVE_ALIGNMENT) u8 {
+        return @alignCast(std.mem.sliceAsBytes(self.buffer_pairs));
+    }
+
     fn acquireBuffer(self: *Self) ?*connection.BufferPair {
         if (self.free_count == 0) return null;
         self.free_count -= 1;
@@ -634,7 +641,7 @@ pub const EpollServer = struct {
         const idx: u32 = @intCast((addr - base) / @sizeOf(connection.BufferPair));
         if (idx >= self.buf_pool_size) return;
 
-        @memset(std.mem.asBytes(pair), 0);
+        sys.discard(std.mem.asBytes(pair));
 
         self.free_stack[self.free_count] = @intCast(idx);
         self.free_count += 1;
@@ -836,6 +843,30 @@ test "a connection epoll refuses gives its slot and buffer back" {
     try std.testing.expectEqual(slots_before, server.free_slot_count);
     try std.testing.expectEqual(buffers_before, server.free_count);
     try std.testing.expect(!server.fd_to_slot.contains(not_pollable));
+}
+
+test "a reactor's buffer pool is resident only while a connection holds the buffer" {
+    // Goal: a reactor must not pay for buffers no connection is using, and a buffer must come
+    // back from the pool zeroed whatever its last connection left in it. Method: measure the
+    // pool's resident bytes at start-up, with one buffer written end to end, and after its
+    // release, allowing for a kernel that backs the pool with huge pages.
+    const server = try plainTestServer();
+    defer server.destroy();
+    const pool = server.bufferBytes();
+    try std.testing.expectEqual(@as(usize, 0), try sys.residentBytes(pool));
+
+    const pair = server.acquireBuffer().?;
+    @memset(std.mem.asBytes(pair), 0xAB);
+    try std.testing.expect(try sys.residentBytes(pool) >= @sizeOf(connection.BufferPair));
+
+    server.releaseBuffer(pair);
+    try std.testing.expect(try sys.residentBytes(pool) <= 2 * sys.HUGE_PAGE_SIZE_MAX);
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(pair), 0));
+    try std.testing.expectEqual(server.buf_pool_size, server.free_count);
+}
+
+test "every buffer pair starts on an OS page, so its release can drop its pages" {
+    try std.testing.expectEqual(@as(usize, 0), @sizeOf(connection.BufferPair) % (64 * 1024));
 }
 
 fn socketPair() ![2]sys.fd_t {
