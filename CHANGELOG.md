@@ -17,7 +17,9 @@ No public API, on-disk, WAL or wire format change.
   `Allocator.alloc`, which in Debug and ReleaseSafe fills new memory and so made all of it
   resident at start-up: 320 MiB for a 256 MB cache and 80 MiB per reactor. They are now
   private anonymous mappings that cost resident memory only where they are touched: 1 MiB
-  for a freshly opened 256 MB cache and 0.3 MiB for an idle reactor.
+  for a freshly opened 256 MB cache and 0.3 MiB for an idle reactor. Where the kernel has
+  transparent huge pages set to `always`, a filling cache commits a huge page at a time, so
+  it can run ahead of what it holds until it is full; the buffer pools opt out of huge pages.
 - **A released connection buffer gives its pages back to the kernel.** Release used to zero
   all 320 KiB of the pair in place; it now drops the pages (they read as zeroes when next
   touched) and falls back to zeroing where the kernel refuses, so a reactor's resident

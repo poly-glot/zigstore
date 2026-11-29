@@ -20,6 +20,12 @@ pub const BufferPair = struct {
     response_buf: [RESPONSE_BUF_SIZE]u8 = undefined,
 };
 
+comptime {
+    if (@sizeOf(BufferPair) % (64 * 1024) != 0) {
+        @compileError("BufferPair must be whole OS pages (up to 64 KiB) so a reactor can hand a released pair's pages back");
+    }
+}
+
 pub const Connection = struct {
     fd: sys.fd_t = -1,
     phase: Phase = .empty,

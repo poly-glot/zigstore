@@ -163,6 +163,7 @@ pub const EpollServer = struct {
         const buf_pool_size: u32 = BUFFER_POOL_SIZE;
         const buffer_bytes = try sys.reserve(buf_pool_size * @sizeOf(connection.BufferPair));
         errdefer sys.release(buffer_bytes);
+        sys.disableHugePages(buffer_bytes);
         const buffer_pairs: []connection.BufferPair = std.mem.bytesAsSlice(connection.BufferPair, buffer_bytes);
         const buf_free_stack = try allocator.alloc(u16, buf_pool_size);
         errdefer allocator.free(buf_free_stack);
@@ -849,7 +850,7 @@ test "a reactor's buffer pool is resident only while a connection holds the buff
     // Goal: a reactor must not pay for buffers no connection is using, and a buffer must come
     // back from the pool zeroed whatever its last connection left in it. Method: measure the
     // pool's resident bytes at start-up, with one buffer written end to end, and after its
-    // release, allowing for a kernel that backs the pool with huge pages.
+    // release.
     const server = try plainTestServer();
     defer server.destroy();
     const pool = server.bufferBytes();
@@ -857,16 +858,13 @@ test "a reactor's buffer pool is resident only while a connection holds the buff
 
     const pair = server.acquireBuffer().?;
     @memset(std.mem.asBytes(pair), 0xAB);
-    try std.testing.expect(try sys.residentBytes(pool) >= @sizeOf(connection.BufferPair));
+    const resident_in_use = try sys.residentBytes(pool);
+    try std.testing.expect(resident_in_use >= @sizeOf(connection.BufferPair));
 
     server.releaseBuffer(pair);
-    try std.testing.expect(try sys.residentBytes(pool) <= 2 * sys.HUGE_PAGE_SIZE_MAX);
+    try std.testing.expect(try sys.residentBytes(pool) + @sizeOf(connection.BufferPair) <= resident_in_use);
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(pair), 0));
     try std.testing.expectEqual(server.buf_pool_size, server.free_count);
-}
-
-test "every buffer pair starts on an OS page, so its release can drop its pages" {
-    try std.testing.expectEqual(@as(usize, 0), @sizeOf(connection.BufferPair) % (64 * 1024));
 }
 
 fn socketPair() ![2]sys.fd_t {
