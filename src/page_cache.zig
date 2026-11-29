@@ -18,9 +18,15 @@ pub const CacheError = error{
     PageLimitExhausted,
 };
 
+/// The alignment of every page image the cache hands out.
+pub const FRAME_ALIGNMENT = sys.RESERVE_ALIGNMENT;
+
+/// The bookkeeping of one cache frame. The page image lives apart from it, in the cache's
+/// reserved frame region, so the entries pack densely and `data` keeps its address for the
+/// life of the cache.
 pub const CacheEntry = struct {
     page_id: page.PageId = page.INVALID_PAGE,
-    data: [page.PAGE_SIZE]u8 align(4096) = undefined,
+    data: *align(FRAME_ALIGNMENT) [page.PAGE_SIZE]u8,
     dirty: bool = false,
     pin_count: u32 = 0,
     prev: ?*CacheEntry = null,
@@ -68,6 +74,7 @@ pub const PageCache = struct {
     shards: [NUM_SHARDS]CacheShard,
     file: Io.File,
     allocator: std.mem.Allocator,
+    frames: []align(FRAME_ALIGNMENT) u8,
     hit_count: std.atomic.Value(u64),
     miss_count: std.atomic.Value(u64),
     page_count: u32,
@@ -83,11 +90,16 @@ pub const PageCache = struct {
 
         const per_shard = @max(capacity / NUM_SHARDS, 1);
 
+        const frame_bytes = std.math.mul(usize, per_shard * NUM_SHARDS, page.PAGE_SIZE) catch return error.OutOfMemory;
+        const frames = try sys.reserve(frame_bytes);
+        errdefer sys.release(frames);
+
         var self = PageCache{
             .io = io,
             .shards = undefined,
             .file = file,
             .allocator = allocator,
+            .frames = frames,
             .hit_count = std.atomic.Value(u64).init(0),
             .miss_count = std.atomic.Value(u64).init(0),
             .page_count = pc,
@@ -106,7 +118,9 @@ pub const PageCache = struct {
             }
         }
 
-        for (&self.shards) |*shard| {
+        for (&self.shards, 0..) |*shard, shard_index| {
+            const shard_frames = frames[shard_index * per_shard * page.PAGE_SIZE ..][0 .. per_shard * page.PAGE_SIZE];
+
             const entries = try allocator.alloc(CacheEntry, per_shard);
             errdefer allocator.free(entries);
 
@@ -115,7 +129,7 @@ pub const PageCache = struct {
             try fl.ensureTotalCapacity(allocator, per_shard);
 
             for (0..per_shard) |i| {
-                entries[i] = CacheEntry{};
+                entries[i] = CacheEntry{ .data = @alignCast(shard_frames[i * page.PAGE_SIZE ..][0..page.PAGE_SIZE]) };
                 fl.appendAssumeCapacity(&entries[i]);
             }
 
@@ -146,6 +160,7 @@ pub const PageCache = struct {
             shard.free_list.deinit(self.allocator);
             self.allocator.free(shard.entries);
         }
+        sys.release(self.frames);
     }
 
     inline fn shardIndex(page_id: page.PageId) usize {
@@ -170,7 +185,7 @@ pub const PageCache = struct {
             entry.pin_count += 1;
             if (mark_dirty) self.markDirty(entry);
             moveToFront(shard, entry);
-            return @ptrCast(@alignCast(&entry.data));
+            return @ptrCast(entry.data);
         }
 
         _ = self.miss_count.fetchAdd(1, .monotonic);
@@ -181,7 +196,7 @@ pub const PageCache = struct {
             entry.pin_count = 0;
             shard.free_list.appendAssumeCapacity(entry);
         }
-        try readFromDisk(page_id, &entry.data, self.file.handle);
+        try readFromDisk(page_id, entry.data, self.file.handle);
         try shard.map.put(page_id, entry);
 
         entry.page_id = page_id;
@@ -189,7 +204,7 @@ pub const PageCache = struct {
         if (mark_dirty) self.markDirty(entry);
         moveToFront(shard, entry);
 
-        return @ptrCast(@alignCast(&entry.data));
+        return @ptrCast(entry.data);
     }
 
     fn markDirty(self: *PageCache, entry: *CacheEntry) void {
@@ -249,8 +264,8 @@ pub const PageCache = struct {
             while (it.next()) |kv| {
                 const entry = kv.value_ptr.*;
                 if (!entry.dirty) continue;
-                stampChecksum(&entry.data);
-                try appendJournalRecord(journal.handle, &crc, &offset, entry.page_id, &entry.data);
+                stampChecksum(entry.data);
+                try appendJournalRecord(journal.handle, &crc, &offset, entry.page_id, entry.data);
                 count += 1;
             }
         }
@@ -283,7 +298,7 @@ pub const PageCache = struct {
             while (it.next()) |kv| {
                 const entry = kv.value_ptr.*;
                 if (!entry.dirty) continue;
-                try sys.pwriteAll(self.file.handle, &entry.data, @as(u64, entry.page_id) * page.PAGE_SIZE);
+                try sys.pwriteAll(self.file.handle, entry.data, @as(u64, entry.page_id) * page.PAGE_SIZE);
             }
         }
     }
@@ -532,6 +547,59 @@ test "pin prevents eviction" {
     const pg2 = try cache.getPage(pid2);
     _ = pg2;
     cache.unpinPage(pid2);
+}
+
+test "a frame's bookkeeping is a few machine words, not a page" {
+    try std.testing.expect(@sizeOf(CacheEntry) <= 64);
+}
+
+test "a freshly initialised cache commits no frame, and a fetched page commits only its own" {
+    // Goal: an idle or partly filled cache costs what it holds, not its configured size.
+    // Method: measure the resident bytes of the frame region of a 64 MiB cache after init and
+    // after one page has been fetched, allowing for a kernel that backs it with huge pages.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "store.dat", .{ .read = true });
+    defer file.close(std.testing.io);
+
+    const frame_count = 4096;
+    var cache = try PageCache.init(std.testing.io, std.testing.allocator, file, frame_count);
+    defer cache.deinit();
+    try std.testing.expectEqual(@as(usize, frame_count * page.PAGE_SIZE), cache.frames.len);
+    try std.testing.expectEqual(@as(usize, 0), try sys.residentBytes(cache.frames));
+
+    const pid = try cache.allocatePage();
+    _ = try cache.getPage(pid);
+    cache.unpinPage(pid);
+
+    const resident = try sys.residentBytes(cache.frames);
+    try std.testing.expect(resident >= page.PAGE_SIZE);
+    try std.testing.expect(resident <= 2 * sys.HUGE_PAGE_SIZE_MAX);
+}
+
+test "every page the cache hands out is frame-aligned, inside the frame region and its own" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "store.dat", .{ .read = true });
+    defer file.close(std.testing.io);
+
+    const frame_count = NUM_SHARDS * 2;
+    var cache = try PageCache.init(std.testing.io, std.testing.allocator, file, frame_count);
+    defer cache.deinit();
+
+    var addresses: [frame_count]usize = undefined;
+    for (&addresses) |*address| {
+        const pid = try cache.allocatePage();
+        address.* = @intFromPtr(try cache.getPage(pid));
+        cache.unpinPage(pid);
+    }
+
+    const region_start = @intFromPtr(cache.frames.ptr);
+    std.mem.sort(usize, &addresses, {}, std.sort.asc(usize));
+    for (addresses, 0..) |address, i| {
+        try std.testing.expect(std.mem.isAligned(address, FRAME_ALIGNMENT));
+        try std.testing.expectEqual(region_start + i * page.PAGE_SIZE, address);
+    }
 }
 
 fn createTempFileAt(path: []const u8) !Io.File {
