@@ -259,6 +259,57 @@ pub fn nanoTimestamp() i128 {
     return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
+/// The alignment of memory returned by `reserve`.
+pub const RESERVE_ALIGNMENT = 4096;
+
+/// Map `len` bytes of private anonymous memory. The kernel hands it over zero-filled and
+/// commits a page only when it is first touched, so a reservation costs address space, not
+/// resident memory. Pair with `release`.
+pub fn reserve(len: usize) error{OutOfMemory}![]align(RESERVE_ALIGNMENT) u8 {
+    const rc = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
+    const ptr: [*]align(RESERVE_ALIGNMENT) u8 = @ptrFromInt(rc);
+    return ptr[0..len];
+}
+
+pub fn release(memory: []align(RESERVE_ALIGNMENT) u8) void {
+    _ = linux.munmap(memory.ptr, memory.len);
+}
+
+/// The most that touching one byte commits when the kernel backs a mapping with huge pages.
+pub const HUGE_PAGE_SIZE_MAX = 2 * 1024 * 1024;
+
+/// How many bytes of `memory` are resident, in whole OS pages, as `mincore` reports them.
+pub fn residentBytes(memory: []align(RESERVE_ALIGNMENT) u8) Error!usize {
+    const os_page = std.heap.pageSize();
+    var states: [4096]u8 = undefined;
+    var resident_pages: usize = 0;
+    var offset: usize = 0;
+    while (offset < memory.len) {
+        const chunk = memory[offset..@min(memory.len, offset + states.len * os_page)];
+        _ = try check(linux.mincore(chunk.ptr, chunk.len, &states));
+        for (states[0 .. std.math.divCeil(usize, chunk.len, os_page) catch unreachable]) |state| {
+            resident_pages += state & 1;
+        }
+        offset += chunk.len;
+    }
+    return resident_pages * os_page;
+}
+
+test "reserved memory is aligned, zero-filled and resident only where it has been touched" {
+    const memory = try reserve(64 * 1024 * 1024);
+    defer release(memory);
+
+    try std.testing.expect(std.mem.isAligned(@intFromPtr(memory.ptr), RESERVE_ALIGNMENT));
+    try std.testing.expectEqual(@as(usize, 0), try residentBytes(memory));
+
+    try std.testing.expectEqual(@as(u8, 0), memory[memory.len - 1]);
+    memory[0] = 1;
+    const resident = try residentBytes(memory);
+    try std.testing.expect(resident >= 2 * std.heap.pageSize());
+    try std.testing.expect(resident <= 2 * HUGE_PAGE_SIZE_MAX);
+}
+
 test "preadAll reads back exactly what pwriteAll wrote at the offset" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
