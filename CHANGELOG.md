@@ -3,9 +3,14 @@
 Notable changes per release. Versions follow semver as described in the README; a tag is
 never moved.
 
-## Unreleased (4.0.1)
+## 4.0.1
 
 No public API, on-disk, WAL or wire format change.
+
+Operators: a cache configured larger than the process's memory limit used to fail at start-up,
+when every frame was filled. It now starts and is killed by the kernel once enough frames have
+been read to cross the limit, so size the cache against the limit rather than relying on the
+start-up failure. Resident memory rising while the cache warms is expected.
 
 ### Fixed
 
